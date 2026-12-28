@@ -84,7 +84,13 @@ static void reg_defaults(void) {
         if (!v && g_nreg < 256) v = &g_reg[g_nreg++], strcpy(v->path, path);
         if (v) v->type = 4, v->size = 4, memset(v->data, 0, 4), v->data[0] = (uint8_t)n;
     }
-    /* ux0:data/usm/resolution.txt ("640x362"): the 3D resolution, over whatever the Options menu saved (read at start) */
+    /* ux0:data/usm/resolution.txt ("960x544"): the 3D resolution, over whatever the Options menu saved (read at start).
+       Missing file: create it at the Vita's native resolution, so a fresh install runs at 960x544 */
+    FILE* chk = fopen(USM_DIR "resolution.txt", "r");
+    if (!chk) {
+        FILE* wf = fopen(USM_DIR "resolution.txt", "w");
+        if (wf) { fprintf(wf, "960x544"); fclose(wf); }
+    } else fclose(chk);
     FILE* rf = fopen(USM_DIR "resolution.txt", "r");
     unsigned rw, rh;
     if (rf) {
