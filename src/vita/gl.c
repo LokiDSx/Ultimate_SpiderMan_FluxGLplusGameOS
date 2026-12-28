@@ -1208,6 +1208,7 @@ __attribute__((hot)) static void run(Arena* a) {
 /* logs when 4 s pass without a Present: whether the game thread waits on the render thread or the other way round */
 static void* watchdog(void* arg) {
     (void)arg;
+    if (g_core3) sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x80000);
     uint32_t last = 0, quiet = 0;
     for (;;) {
         sceKernelDelayThread(1000000);

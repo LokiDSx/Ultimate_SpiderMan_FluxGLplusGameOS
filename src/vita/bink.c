@@ -193,8 +193,12 @@ static AVCodecContext* codec(enum AVCodecID id, uint32_t tag, uint32_t extra) {
     cx->codec_tag = tag;
     cx->extradata = av_mallocz(4 + AV_INPUT_BUFFER_PADDING_SIZE);
     if (cx->extradata) memcpy(cx->extradata, &extra, 4), cx->extradata_size = 4;
-    if (id == AV_CODEC_ID_BINKVIDEO) cx->width = (int)g_w, cx->height = (int)g_h;
-    else cx->sample_rate = g_arate, av_channel_layout_default(&cx->ch_layout, g_aflags & 0x2000 ? 2 : 1);
+    if (id == AV_CODEC_ID_BINKVIDEO) {
+        cx->width = (int)g_w, cx->height = (int)g_h;
+        cx->thread_count = 2;  /* use the 4th core for slice decoding when it is unlocked */
+        cx->thread_type = FF_THREAD_SLICE;
+    } else cx->sample_rate = g_arate, av_channel_layout_default(&cx->ch_layout, g_aflags & 0x2000 ? 2 : 1),
+           cx->thread_count = 2;
     if (avcodec_open2(cx, d, NULL) < 0) avcodec_free_context(&cx);
     return cx;
 }

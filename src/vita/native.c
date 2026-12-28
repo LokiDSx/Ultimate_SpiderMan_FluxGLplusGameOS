@@ -514,7 +514,10 @@ static void call0(Ctx* w, void (*f)(Ctx*), uint32_t arg) {  /* a cdecl guest fun
 }
 static void* worker_main(void* arg) {
     (void)arg;
-    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x40000);  /* core 2, its own (game threads and the mixer: core 1) */
+    /* core 3 when GameOS/CapUnlocker unlocks it (it is ~17% busy), else core 2: the pipeline worker is the heaviest
+       CPU job (smoke, mesh copies), so it goes where the spare cycles are; core 2 stays as the fallback */
+    if (g_core3 && sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x80000) >= 0) { /* core 3 */ }
+    else sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x40000);  /* core 2 */
     g_wc = ctx_new(0x100000);
     g_wsp = g_wc->esp;
 #ifdef RC_PROFILE
