@@ -2,7 +2,8 @@
 
 A PS Vita port of Ultimate Spider-Man (PC, 2005), made by statically recompiling the PC game's `USM.exe` to C
 (every x86 instruction becomes equivalent C, like N64Recomp / XenonRecomp), then running that on the Vita with
-its own Windows, Direct3D 9, DirectSound and input layer on top of vitaGL.
+its own Windows, Direct3D 9, DirectSound and input layer on top of FluxGL (a vitaGL fork with state caching and batching).
+The VPK can boot itself into [GameOS](https://github.com/shoui520/PSP2-GameOS) for more RAM and locked max clocks.
 
 **No game code or data is in this repo.** You need your own copy of the PC game. The translated code is
 generated on your machine from your `USM.exe`.
@@ -10,7 +11,11 @@ generated on your machine from your `USM.exe`.
 ## What you need
 - The PC version's `USM.exe` (SHA-256 `5d554ef69e8066eed9e327a4fe331992124aee6de16af54bd7ac5c5dcb0488b8`) and its
   `Data` folder.
-- [VitaSDK](https://vitasdk.org) with vitaGL, vitashark and mathneon (`vdpm vitaGL vitashark mathneon`).
+- [VitaSDK](https://vitasdk.org) with vitashark and mathneon (`vdpm vitashark mathneon`).
+- [FluxGL](https://github.com/rivalzigzack/FluxGL) built with `make -B -j4` (hard-float, the default). Put the folder next to this
+  repo (`../FluxGL`), or set `FLUXGL_DIR` to it. Without it the build uses the vitaGL from VitaSDK.
+- [GameOS SDK](https://github.com/shoui520/PSP2-GameOS): clone the repo next to this one (`../PSP2-GameOS`), or set
+  `GAMEOS_SDK_DIR` to its `sdk` folder. Build with `-DUSM_GAMEOS=OFF` to leave GameOS out.
 - Python 3 with `capstone`, and `cmake` + `ninja`: `py -m pip install capstone cmake ninja`.
 - On the Vita: `ur0:data/libshacccg.suprx` (the shader compiler, extracted the usual way for vitaGL games).
 
@@ -38,6 +43,22 @@ versions in `src/vita/native.c` are Vita-only.
 4. Start the game. If USM.exe or the shader compiler is missing, it says so on screen. With an (empty)
    `ux0:data/usm/debug.txt` it writes `ux0:data/usm/log.txt` (frame times, settings in use, errors).
 
+## GameOS
+The VPK asks to reboot into GameOS at start when GameOS is installed. Press No (or run without GameOS) and the game
+starts on stock Vita OS as before. In GameOS it gets 482 MiB Main RAM, 128 MiB linear CDRAM and the locked maximum
+clocks. The system message dialog for missing files is not available in GameOS; the reason is only in `log.txt`.
+Install GameOS first (see its README) and add `ur0:tai/gameos_loader.skprx` under `*KERNEL`.
+
+In GameOS the 4th core (CPU3) is unlocked for games, and the port uses it for sound mixing (music, speech, effects),
+asynchronous file reads (music, speech, city streaming), movie decoding with its colour conversion, and FluxGL's
+cleanup thread. With `debug.txt` the log starts with `cpu: 4th core (CPU3) ...` and names the core of each thread.
+Stock Vita OS keeps CPU3 for the system, so there the same work runs on core 1. On stock firmware,
+[CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) (`CapUnlocker.skprx` under `*KERNEL`) unlocks CPU3 the same
+way as GameOS does; the port checks at start and uses the 4th core when it is available.
+
+The build uses FluxGL with the CACHED profile by default. Write `flux_profile.txt` in `ux0:data/usm/` to change it:
+`0` COMPAT, `1` CACHED, `2` BATCHED, `3` GATHER.
+
 ## Controls
 Left stick move, right stick camera, Cross jump, Square punch, Triangle kick, L web zip, R web swing, Circle wall
 crawl, rear touchpad camera lock, Start pause, Select map, D-pad menus. Prompts show the Vita's buttons as icons.
@@ -56,7 +77,7 @@ Press **Settings** on the game's LiveArea page to change these. Each one is save
 | `dxt_native.txt` | `2` | World texture detail: `1` high, `2` medium, `3` low, `0` the older blurry path. |
 | `anim_half.txt` | `12` | Characters farther than this (metres) from Spider-Man animate every other frame. `0` = off. |
 | `build_cull.txt` | `2` | The game stops preparing objects past this many times the view distance. `0` = the game's own (3 km). |
-| `fps_cap.txt` | `30` | Frame rate cap. `0` = none. `20`, `30` and `60` are held by the display, for even frames. |
+| `fps_cap.txt` | `26` | Frame rate cap. `0` = none. `20`, `30` and `60` are held by the display, for even frames; others (like `26`) use a timer. |
 | `cut_fog.txt` | `0` | `1` keeps the fog in cutscenes. Faster, but hides the far city. |
 | `smoke.txt` | `2` | Particles drawn from big smoke and fire effects: `1` all, `2` every other one, `3` every third. |
 | `map_lod.txt` | `4` | How small (pixels) far boxes may get before they are dropped from the zoomed-out map and from heavy cutscenes. `0` = keep all. |
@@ -73,6 +94,7 @@ For debugging only:
 | `gl_cache.txt` | `1` | `0` sends every graphics call again on each draw. |
 | `release_later.txt` | `1` | `0` releases graphics data at once, which pauses more often. |
 | `vsync.txt` | `1` | `0` holds the frame rate cap with a timer instead of the display. |
+| `flux_profile.txt` | `1` | FluxGL profile: `0` COMPAT, `1` CACHED, `2` BATCHED, `3` GATHER. |
 
 If the game stops with an error, `ux0:data/usm/crash.txt` has a short note about it, even without `debug.txt`. Attach
 it to bug reports.

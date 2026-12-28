@@ -19,13 +19,48 @@ if(NOT RECOMP_GEN)
 endif()
 file(GLOB VITA_SRC CONFIGURE_DEPENDS ${SRC}/vita/*.c)
 # OFF: the null renderer (no drawing, Present logs the fps), for checking the game's CPU cost alone
-option(USM_VITAGL "draw with vitaGL (needs ur0:data/libshacccg.suprx on the Vita)" ON)
+option(USM_VITAGL "draw with vitaGL/FluxGL (needs ur0:data/libshacccg.suprx on the Vita)" ON)
 if(NOT USM_VITAGL)
     list(FILTER VITA_SRC EXCLUDE REGEX "/gl\\.c$")
 endif()
 
+# FluxGL (vitaGL fork): a folder with libvitaGL.a and source/vitaGL.h. Empty: the vitaGL from VitaSDK.
+# Default: ../FluxGL (next to this repo) or the FLUXGL_DIR environment variable.
+set(FLUXGL_DIR "$ENV{FLUXGL_DIR}" CACHE PATH "FluxGL folder (libvitaGL.a + source/vitaGL.h); empty = VitaSDK vitaGL")
+if(NOT FLUXGL_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../FluxGL/libvitaGL.a")
+    set(FLUXGL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../FluxGL" CACHE PATH "FluxGL folder (libvitaGL.a + source/vitaGL.h); empty = VitaSDK vitaGL" FORCE)
+endif()
+set(VITA_GL_LIB vitaGL)
+if(USM_VITAGL AND FLUXGL_DIR)
+    if(NOT EXISTS "${FLUXGL_DIR}/libvitaGL.a" OR NOT EXISTS "${FLUXGL_DIR}/source/vitaGL.h")
+        message(FATAL_ERROR "FLUXGL_DIR needs libvitaGL.a and source/vitaGL.h: ${FLUXGL_DIR}")
+    endif()
+    set(VITA_GL_LIB "${FLUXGL_DIR}/libvitaGL.a")
+    message(STATUS "vitaGL: ${FLUXGL_DIR} (FluxGL)")
+elseif(USM_VITAGL)
+    message(STATUS "vitaGL: VitaSDK (vitaGL)")
+endif()
+
+# GameOS SDK (PSP2-GameOS): the VPK boots itself into GameOS (482 MiB Main RAM, 128 MiB linear CDRAM, max clocks).
+# Default: ../PSP2-GameOS/sdk (next to this repo) or the GAMEOS_SDK_DIR environment variable.
+option(USM_GAMEOS "GameOS SDK: boot into GameOS for more RAM and locked max clocks" ON)
+set(GAMEOS_SDK_DIR "$ENV{GAMEOS_SDK_DIR}" CACHE PATH "PSP2-GameOS sdk folder (CMakeLists.txt + include/gameos_sdk.h)")
+if(USM_GAMEOS AND NOT GAMEOS_SDK_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../PSP2-GameOS/sdk/CMakeLists.txt")
+    set(GAMEOS_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../PSP2-GameOS/sdk" CACHE PATH "PSP2-GameOS sdk folder (CMakeLists.txt + include/gameos_sdk.h)" FORCE)
+endif()
+if(USM_GAMEOS)
+    if(NOT GAMEOS_SDK_DIR OR NOT EXISTS "${GAMEOS_SDK_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "USM_GAMEOS needs GAMEOS_SDK_DIR (the sdk/ folder of PSP2-GameOS), or -DUSM_GAMEOS=OFF")
+    endif()
+    add_subdirectory("${GAMEOS_SDK_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/gameos_sdk")
+    message(STATUS "GameOS SDK: ${GAMEOS_SDK_DIR}")
+endif()
+
 add_executable(usm ${RECOMP_GEN} ${SRC}/recomp/fpu_port.c ${VITA_SRC})
 target_include_directories(usm PRIVATE ${SRC}/recomp ${SRC}/recomp/gen ${SRC}/vita)
+if(USM_VITAGL AND FLUXGL_DIR)
+    target_include_directories(usm BEFORE PRIVATE "${FLUXGL_DIR}/source")
+endif()
 # main.c logs __DATE__ __TIME__ as the log's first line: rebuild it every time so the stamp is the build's own
 add_custom_target(build_stamp ALL COMMAND ${CMAKE_COMMAND} -E touch_nocreate ${SRC}/vita/main.c)
 add_dependencies(usm build_stamp)
@@ -53,9 +88,16 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/../vendor/ffmpeg/ffmpeg.cmake)
 target_link_libraries(usm ffbink)
 if(USM_VITAGL)
     target_compile_definitions(usm PRIVATE USM_VITAGL)
-    target_link_libraries(usm vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
+    if(FLUXGL_DIR)
+        target_compile_definitions(usm PRIVATE USE_FLUXGL)
+    endif()
+    target_link_libraries(usm ${VITA_GL_LIB} vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
         SceGxm_stub SceDisplay_stub SceSysmodule_stub SceAppMgr_stub SceCommonDialog_stub SceIme_stub SceAppUtil_stub
         stdc++)
+endif()
+if(USM_GAMEOS)
+    target_compile_definitions(usm PRIVATE USM_GAMEOS)
+    target_link_libraries(usm GameOS::sdk)
 endif()
 # gl.c: vitaGL's 2 MB uniform pool wraps within a frame and corrupts heavy scenes
 target_link_options(usm PRIVATE -Wl,--wrap=vglReserveUniformCircularPoolBuffer)

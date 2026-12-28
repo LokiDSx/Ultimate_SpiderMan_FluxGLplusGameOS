@@ -44,6 +44,11 @@ uint32_t guest_call(uint32_t fn, int n, const uint32_t* args);
 uint32_t crt_data_import(const char* name);  /* shims_crt.c: guest address of a C runtime variable, or 0 */
 void* crt_file(uint32_t f);                   /* a guest FILE* as a host FILE* (_iob's streams included) */
 void apc_run(Ctx* c);                         /* shims_kernel32.c: run this thread's queued I/O completions */
+/* the 4th core (CPU3, affinity 0x80000): GameOS unlocks it for games; stock Vita OS keeps it for the system, so
+   anything meant for it falls back to core 1. g_core3 is set once in main.c */
+extern int g_core3;
+int aux_cpu_mask(void);                       /* 0x80000 when core 3 is usable, else 0 */
+int pin_core3(const char* what);              /* moves the calling thread to core 3 (else core 1); logs it */
 void vlog(const char* fmt, ...);
 void vcrash(const char* fmt, ...);  /* rt_vita.c: vlog + ux0:data/usm/crash.txt, always */
 int log_on(void);  /* debug.txt there: log.txt and the speed report */

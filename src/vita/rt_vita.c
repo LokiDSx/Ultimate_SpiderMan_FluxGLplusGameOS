@@ -57,6 +57,24 @@ void rc_log(const char* fmt, ...) {
     vlog("%s", buf);
 }
 
+/* ---- the 4th core (CPU3, affinity 0x80000) ---- */
+int g_core3;
+int aux_cpu_mask(void) { return g_core3 ? 0x80000 : 0; }
+int pin_core3(const char* what) {
+#ifndef USM_VPC
+    if (g_core3 && sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x80000) >= 0) {
+        vlog("%s: core 3 (4th core)\n", what);
+        return 3;
+    }
+    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x20000);
+    vlog("%s: core 1 (core 3 is locked on stock firmware)\n", what);
+    return 1;
+#else
+    (void)what;
+    return 1;
+#endif
+}
+
 void negative_guest(uint32_t a) {
     static int told;
     if (!told) told = 1, vlog("warning: allocation below the image (guest address %08x)\n", a);

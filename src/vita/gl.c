@@ -17,6 +17,9 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <vitaGL.h>
+#if defined(USM_GAMEOS) && !defined(USM_VPC)
+#include "gameos_sdk.h"
+#endif
 
 #include "d3d9.h"
 #include "d3d_cg.h"
@@ -72,8 +75,33 @@ static void init_(uint32_t bw, uint32_t bh) {
     vglSetVDMBufferSize(256 * 1024);
     vglSetVertexBufferSize(4 * 1024 * 1024);
     vglSetFragmentBufferSize(1024 * 1024);
+#if defined(USM_GAMEOS)
+    if (gameosSdkIsGameOS()) {
+        /* GameOS: cached USER_RW up to 482 MiB (upstream vitaGL clamps uncached RAM to 200 MiB) */
+        vglUseCachedMem(GL_TRUE);
+        vlog("gl: GameOS, vitaGL RAM pool in cached USER_RW\n");
+    }
+#endif
+#endif
+#if defined(USE_FLUXGL) && !defined(USM_VPC)
+    if (aux_cpu_mask()) vglSetupGarbageCollector(0x10000100, 0x80000), vlog("gl: FluxGL garbage collector on core 3\n");
 #endif
     vglInitExtended(0, 960, 544, 24 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);  /* RAM left to the system: thread stacks, movies */
+#ifdef USE_FLUXGL
+    {
+        /* FluxGL profile (ux0:data/usm/flux_profile.txt): 0 COMPAT, 1 CACHED (default), 2 BATCHED, 3 GATHER */
+        static const char* const names[] = {"COMPAT", "CACHED", "BATCHED", "GATHER"};
+        int profile = VGL_PROFILE_CACHED;
+        FILE* pf = fopen(USM_DIR "flux_profile.txt", "r");
+        if (pf) {
+            if (fscanf(pf, "%d", &profile) != 1) profile = VGL_PROFILE_CACHED;
+            fclose(pf);
+        }
+        if (profile < VGL_PROFILE_COMPAT || profile > VGL_PROFILE_GATHER) profile = VGL_PROFILE_CACHED;
+        GLboolean ok = vglApplyProfile((VglFluxProfile)profile);
+        vlog("gl: FluxGL profile %d %s (%s)\n", profile, names[profile], ok ? "applied" : "rejected");
+    }
+#endif
     cg_log = vlog;
     FILE* d = fopen(USM_DIR "gl_cache.txt", "r");
     if (d) {
@@ -251,7 +279,7 @@ static void pace(void) {
     static int cap = -1;
     static uint64_t next;
     if (cap < 0) {
-        cap = 30;
+        cap = 26;
         FILE* f = fopen(USM_DIR "fps_cap.txt", "r");
         if (f) {
             if (fscanf(f, "%d", &cap) != 1 || cap < 5 || cap > 60) cap = 0;
@@ -685,15 +713,19 @@ static void cache_preload(void) {
     closedir(dir);
     vlog("gl: %d cached programs preloaded\n", g_ncache);
 }
+/* Cache files start with this tag: binaries from another renderer or format version (e.g. the old vitaGL
+   shadercache) are ignored and replaced instead of being fed to glProgramBinary (crashed in glAttachShader) */
+static const char CACHE_TAG[8] = {'U', 'S', 'M', 'G', 'L', 'B', '1', 0};
 static int cache_load(GLuint pr, const char* path) {
     if (!*path || !cache_on()) return 0;
     if (g_ncache < 0) cache_preload();
     const char* name = strrchr(path, '/') + 1;
     for (int i = 0; i < g_ncache; i++)
         if (!strcmp(g_cache[i].name, name)) {
-            glProgramBinary(pr, 0, g_cache[i].d, (GLsizei)g_cache[i].n);
+            int ok = g_cache[i].n > 8 && !memcmp(g_cache[i].d, CACHE_TAG, 8);
+            if (ok) glProgramBinary(pr, 0, (const uint8_t*)g_cache[i].d + 8, (GLsizei)(g_cache[i].n - 8));
             free(g_cache[i].d), g_cache[i] = g_cache[--g_ncache];  /* used once: a program is made once per run */
-            return 1;
+            return ok;
         }
     return 0;
 }
@@ -702,14 +734,15 @@ static void cache_save(GLuint pr, const char* path) {
     GLint n = 0;
     glGetProgramiv(pr, GL_PROGRAM_BINARY_LENGTH, &n);
     if (n <= 0) return;
-    void* d = malloc(n + 64);
+    uint8_t* d = malloc(n + 64 + 8);
     GLsizei w = 0;
     GLenum fmt = 0;
-    glGetProgramBinary(pr, n + 64, &w, &fmt, d);
+    memcpy(d, CACHE_TAG, 8);
+    glGetProgramBinary(pr, n + 64, &w, &fmt, d + 8);
     if (w > 0) {
         mkdir(CACHE_DIR, 0777);
         FILE* f = fopen(path, "wb");
-        if (f) fwrite(d, 1, w, f), fclose(f);
+        if (f) fwrite(d, 1, (size_t)w + 8, f), fclose(f);
     }
     free(d);
 }

@@ -50,6 +50,7 @@ static void gains(Buf* b) {
 /* ---- the mixer ---- */
 static int mixer(SceSize args, void* argp) {
     (void)args, (void)argp;
+    pin_core3("sound mixer");  /* music, speech and effects: the 4th core when GameOS unlocks it */
     int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, GRAIN, RATE, SCE_AUDIO_OUT_MODE_STEREO);
     if (port < 0) { vlog("sceAudioOutOpenPort failed: %08x\n", port); return 0; }
     static float acc[GRAIN * 2];
@@ -328,9 +329,9 @@ static void DirectSoundCreate8_(Ctx* c) {  /* (guid, ppDS, outer) */
         vt_listener = com_vtable("IDirectSound3DListener", listener_impl);
         vt_3dbuf = com_vtable("IDirectSound3DBuffer", buf3d_impl);
         vt_notify = com_vtable("IDirectSoundNotify", notify_impl);
-        SceUID t = sceKernelCreateThread("usm_mixer", mixer, 0x40, 0x10000, 0, 0x80000, NULL);  /* core 3, else 1 (2 is the pipeline worker's) */
-        if (t < 0) t = sceKernelCreateThread("usm_mixer", mixer, 0x40, 0x10000, 0, 0x20000, NULL);
-        sceKernelStartThread(t, 0, NULL);
+        SceUID t = sceKernelCreateThread("usm_mixer", mixer, 0x40, 0x10000, 0, 0, NULL);  /* mixer() pins itself to core 3 (else 1) */
+        if (t < 0) vlog("sound: mixer thread not created (%x)\n", t);
+        else sceKernelStartThread(t, 0, NULL);
     }
     ST32(ARG(1), com_new(vt_ds, 16));
     vlog("DirectSoundCreate8\n");

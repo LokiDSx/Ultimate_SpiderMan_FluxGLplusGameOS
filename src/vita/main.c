@@ -14,6 +14,9 @@
 #include <psp2/message_dialog.h>
 #include <vitaGL.h>
 #endif
+#if defined(USM_GAMEOS) && !defined(USM_VPC)
+#include "gameos_sdk.h"
+#endif
 
 #include "vita.h"
 
@@ -31,14 +34,21 @@ static uint8_t* g_image;
 static void fatal(const char* msg) {
     vlog("%s\n", msg);
 #if defined(USM_VITAGL) && !defined(USM_VPC)
-    vglInitExtended(0, 960, 544, 2 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
-    SceMsgDialogUserMessageParam um = {0};
-    um.buttonType = SCE_MSG_DIALOG_BUTTON_TYPE_OK, um.msg = (const SceChar8*)msg;
-    SceMsgDialogParam p;
-    sceMsgDialogParamInit(&p);
-    p.mode = SCE_MSG_DIALOG_MODE_USER_MSG, p.userMsgParam = &um;
-    if (sceMsgDialogInit(&p) >= 0)
-        while (sceMsgDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING) glClear(GL_COLOR_BUFFER_BIT), vglSwapBuffers(GL_TRUE);
+    /* GameOS has no SceCommonDialog: inside GameOS the message is only in the log */
+    int can_dialog = 1;
+#if defined(USM_GAMEOS)
+    can_dialog = !gameosSdkIsGameOS();
+#endif
+    if (can_dialog) {
+        vglInitExtended(0, 960, 544, 2 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
+        SceMsgDialogUserMessageParam um = {0};
+        um.buttonType = SCE_MSG_DIALOG_BUTTON_TYPE_OK, um.msg = (const SceChar8*)msg;
+        SceMsgDialogParam p;
+        sceMsgDialogParamInit(&p);
+        p.mode = SCE_MSG_DIALOG_MODE_USER_MSG, p.userMsgParam = &um;
+        if (sceMsgDialogInit(&p) >= 0)
+            while (sceMsgDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING) glClear(GL_COLOR_BUFFER_BIT), vglSwapBuffers(GL_TRUE);
+    }
 #endif
     sceKernelExitProcess(1);
 }
@@ -108,6 +118,14 @@ static uint32_t load_exe(void) {
 }
 
 int main(void) {
+#ifdef USM_GAMEOS
+    /* On stock Vita OS: offer a warm boot into GameOS (more RAM, linear VRAM, locked max clocks).
+       Not installed, loader inactive or the user said No: the game runs on stock Vita OS as before. */
+    if (!gameosSdkIsGameOS()) {
+        int ret = gameosSdkBootSelf(GAMEOS_PROFILE_DEFAULT);
+        (void)ret;
+    }
+#endif
 #ifdef USM_VPC
     g_image = vpc_image_alloc(IMAGE_SIZE);
 #else
@@ -126,9 +144,16 @@ int main(void) {
     scePowerSetBusClockFrequency(222);
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
-    /* the game loop runs on this thread: core 0 to itself; the renderer (gl.c) gets core 1, the game's other threads and the mixer
-       core 2 */
+    /* the game loop runs on this thread: core 0 to itself; the renderer (gl.c) gets core 1, the pipeline worker core 2,
+       and core 3 (the 4th core) takes sound mixing, streamed-file I/O, cutscene decoding and FluxGL's cleanup when it is
+       unlocked. GameOS patches threadmgr to allow games on CPU3; stock Vita OS keeps that core for the system */
     sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x10000);
+#ifndef USM_VPC
+    g_core3 = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x80000) >= 0;
+    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x10000);  /* the game loop stays on core 0 */
+#endif
+    vlog("cpu: 4th core (CPU3) %s\n", g_core3 ? "unlocked, used for sound, streaming I/O and movies"
+                                               : "locked by the system (stock Vita OS; GameOS unlocks it for games)");
 #if defined(USM_VITAGL) && !defined(USM_VPC)
     if (!exists("ur0:data/libshacccg.suprx") && !exists("ur0:data/external/libshacccg.suprx"))
         fatal("ur0:data/libshacccg.suprx is missing.\nInstall the shader compiler (see the README), then start the game again.");

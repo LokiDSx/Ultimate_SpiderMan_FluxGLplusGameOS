@@ -183,7 +183,8 @@ static void FindClose_(Ctx* c) {
     c->eax = 1;
 }
 
-/* ---- asynchronous I/O: ReadFileEx/WriteFileEx go to an I/O thread (core 1), which does the transfer and queues the
+/* ---- asynchronous I/O: ReadFileEx/WriteFileEx and the sound streamer's overlapped reads go to an I/O thread (core 3
+   when GameOS unlocks it, else core 1), which does the transfer and queues the
    completion routine for the thread that asked; it runs when that thread next waits alertably (SleepEx), as on
    Windows. The city streamer reads this way on the game thread: done at once, its reads stalled the game when
    swinging fast, and a read it cancelled (CancelIo) still landed and completed as a success, feeding it a stale
@@ -240,7 +241,7 @@ void apc_run(Ctx* c) {
 }
 static void* io_main(void* arg) {
     (void)arg;
-    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x20000);  /* core 1: the renderer's, half idle */
+    pin_core3("async I/O thread");  /* music, speech and city reads */
     for (;;) {
         pthread_mutex_lock(&g_io_m);
         while (!g_io_head) pthread_cond_wait(&g_io_cv, &g_io_m);

@@ -37,8 +37,8 @@ static uint8_t* g_pkt;
 
 /* ---- decoding: the decode thread follows the movie clock, decodes each frame that is due (Bink frames depend on the
    one before, so none is skipped), copies the picture's planes into one of 3 slots (never the one published last or
-   the one being copied), and feeds the sound to a FIFO the audio thread plays from. The game thread, idle while it
-   waits for pictures, converts to BGRx. ---- */
+   the one being copied), converts it to BGRx there (core 3 when GameOS unlocks it), and feeds the sound to a FIFO the
+   audio thread plays from. The game thread only copies the finished picture into the game's texture. ---- */
 static AVCodecContext *g_vc, *g_ac;
 static AVFrame* g_fr;
 static pthread_t g_mthread, g_athread;
@@ -46,6 +46,7 @@ static int g_athread_on;
 static volatile int g_mrun, g_mdone;
 static pthread_mutex_t g_mlock;
 static uint8_t* g_ring[3];
+static uint8_t* g_bgr[3];  /* BGRx pictures, made by the decode thread; NULL: the game thread converts instead */
 static int g_pub = -1, g_busy = -1;
 static volatile uint32_t g_seq;  /* pictures published */
 static uint32_t g_seen;          /* the last one handed to the game */
@@ -75,6 +76,20 @@ static void push_audio(const AVFrame* f) {
     __sync_synchronize();
     g_aw += 2u * n;
 }
+static inline uint8_t clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
+/* Y, U, V planes (BT.601, video range) to 32-bit BGRx, w x h */
+static void yuv_to_bgrx(const uint8_t* Y, const uint8_t* U, const uint8_t* V, uint32_t w, uint32_t h, uint8_t* out) {
+    uint32_t cw = (w + 1) / 2;
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t* o = (uint32_t*)(out + y * w * 4);
+        const uint8_t *yr = Y + y * w, *ur = U + (y / 2) * cw, *vr = V + (y / 2) * cw;
+        for (uint32_t x = 0; x < w; x++) {
+            int C = 298 * (yr[x] - 16), u = ur[x / 2] - 128, v = vr[x / 2] - 128;
+            o[x] = clamp8((C + 516 * u + 128) >> 8) | clamp8((C - 100 * u - 208 * v + 128) >> 8) << 8 |
+                   (uint32_t)clamp8((C + 409 * v + 128) >> 8) << 16 | 0xff000000u;
+        }
+    }
+}
 static void decode(AVCodecContext* cx, const uint8_t* p, uint32_t n, int video) {
     AVPacket* pk = av_packet_alloc();
     if (!pk) return;
@@ -90,6 +105,10 @@ static void decode(AVCodecContext* cx, const uint8_t* p, uint32_t n, int video) 
             for (int pl = 0; pl < 3; pl++) {
                 int w = pl ? (int)(g_w + 1) / 2 : (int)g_w, h = pl ? (int)(g_h + 1) / 2 : (int)g_h;
                 for (int y = 0; y < h; y++) memcpy(o, g_fr->data[pl] + y * g_fr->linesize[pl], w), o += w;
+            }
+            if (g_bgr[s]) {  /* the colour conversion runs here, on the decode thread */
+                uint32_t cw = (g_w + 1) / 2, ch = (g_h + 1) / 2;
+                yuv_to_bgrx(g_ring[s], g_ring[s] + g_w * g_h, g_ring[s] + g_w * g_h + cw * ch, g_w, g_h, g_bgr[s]);
             }
             pthread_mutex_lock(&g_mlock);
             g_pub = s, g_seq++;
@@ -118,6 +137,7 @@ static int read_frame(uint32_t k) {
     return 1;
 }
 static void* movie_main(void* a) {
+    pin_core3("movie decoder");
     uint64_t t0 = sceKernelGetProcessTimeWide();
     uint32_t next = 0;
     while (g_mrun && next < g_frames) {
@@ -131,6 +151,7 @@ static void* movie_main(void* a) {
     return NULL;
 }
 static void* audio_main(void* a) {
+    pin_core3("movie audio");
     enum { GRAIN = 1024, OUT_RATE = 48000 };  /* a multiple of 64, as SceAudio wants */
     static int16_t buf[GRAIN * 2];
     /* the MAIN port only plays 48 kHz (80260008 at the movies' 22050; the one BGM port is the game's mixer), so the
@@ -186,6 +207,7 @@ static void close_movie(void) {
          (sceKernelGetProcessTimeWide() - g_mt0) / 1e6, g_decoded, g_decoded ? g_dec_us / 1000.0 / g_decoded : 0.0, g_under);
     avcodec_free_context(&g_vc), avcodec_free_context(&g_ac), av_frame_free(&g_fr);
     for (int i = 0; i < 3; i++) free(g_ring[i]), g_ring[i] = NULL;
+    for (int i = 0; i < 3; i++) free(g_bgr[i]), g_bgr[i] = NULL;
     free(g_index), g_index = NULL, free(g_pkt), g_pkt = NULL;
     fclose(g_f), g_f = NULL;
     pthread_mutex_destroy(&g_mlock);
@@ -225,10 +247,14 @@ static int open_movie(const char* path) {
     g_fr = av_frame_alloc();
     size_t planes = (size_t)g_w * g_h + 2 * (size_t)((g_w + 1) / 2) * ((g_h + 1) / 2);
     for (int i = 0; i < 3; i++) g_ring[i] = malloc(planes);
+    /* the decode thread converts to BGRx when there is memory for 3 pictures; else the game thread does it */
+    for (int i = 0; i < 3; i++) g_bgr[i] = malloc((size_t)g_w * g_h * 4);
+    if (!g_bgr[0] || !g_bgr[1] || !g_bgr[2]) for (int i = 0; i < 3; i++) free(g_bgr[i]), g_bgr[i] = NULL;
     if (!g_pkt || !g_vc || !g_fr || !g_ring[0] || !g_ring[1] || !g_ring[2]) {
         vlog("movie: decoder setup failed (video %p)\n", (void*)g_vc);
         avcodec_free_context(&g_vc), avcodec_free_context(&g_ac), av_frame_free(&g_fr);
         for (int i = 0; i < 3; i++) free(g_ring[i]), g_ring[i] = NULL;
+        for (int i = 0; i < 3; i++) free(g_bgr[i]), g_bgr[i] = NULL;
         free(g_index), g_index = NULL, free(g_pkt), g_pkt = NULL, fclose(g_f), g_f = NULL;
         return 0;
     }
@@ -245,8 +271,8 @@ static int open_movie(const char* path) {
     return 1;
 }
 
-static inline uint8_t clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
-/* the published picture to 32-bit BGRx (BT.601, video range) */
+/* the published picture to 32-bit BGRx (BT.601, video range); already converted by the decode thread unless that
+   allocation failed, then it is converted here */
 static void copy_picture(uint32_t dest, uint32_t pitch, uint32_t height) {
     pthread_mutex_lock(&g_mlock);
     int s = g_pub;
@@ -254,15 +280,19 @@ static void copy_picture(uint32_t dest, uint32_t pitch, uint32_t height) {
     pthread_mutex_unlock(&g_mlock);
     /* the game sizes the buffer from the size BinkOpen reported, so the picture fits */
     if (s >= 0 && pitch >= g_w * 4 && height >= g_h) {
-        uint32_t cw = (g_w + 1) / 2;
-        const uint8_t *Y = g_ring[s], *U = Y + g_w * g_h, *V = U + cw * ((g_h + 1) / 2);
-        for (uint32_t y = 0; y < g_h; y++) {
-            uint32_t* out = (uint32_t*)H(dest + y * pitch);
-            const uint8_t *yr = Y + y * g_w, *ur = U + (y / 2) * cw, *vr = V + (y / 2) * cw;
-            for (uint32_t x = 0; x < g_w; x++) {
-                int C = 298 * (yr[x] - 16), u = ur[x / 2] - 128, v = vr[x / 2] - 128;
-                out[x] = clamp8((C + 516 * u + 128) >> 8) | clamp8((C - 100 * u - 208 * v + 128) >> 8) << 8 |
-                         (uint32_t)clamp8((C + 409 * v + 128) >> 8) << 16 | 0xff000000u;
+        if (g_bgr[s]) {
+            for (uint32_t y = 0; y < g_h; y++) memcpy(H(dest + y * pitch), g_bgr[s] + y * g_w * 4, g_w * 4);
+        } else {
+            uint32_t cw = (g_w + 1) / 2;
+            const uint8_t *Y = g_ring[s], *U = Y + g_w * g_h, *V = U + cw * ((g_h + 1) / 2);
+            for (uint32_t y = 0; y < g_h; y++) {
+                uint32_t* out = (uint32_t*)H(dest + y * pitch);
+                const uint8_t *yr = Y + y * g_w, *ur = U + (y / 2) * cw, *vr = V + (y / 2) * cw;
+                for (uint32_t x = 0; x < g_w; x++) {
+                    int C = 298 * (yr[x] - 16), u = ur[x / 2] - 128, v = vr[x / 2] - 128;
+                    out[x] = clamp8((C + 516 * u + 128) >> 8) | clamp8((C - 100 * u - 208 * v + 128) >> 8) << 8 |
+                             (uint32_t)clamp8((C + 409 * v + 128) >> 8) << 16 | 0xff000000u;
+                }
             }
         }
     }

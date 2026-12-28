@@ -50,7 +50,7 @@ static const Setting S[] = {
     {"Far objects", "build_cull.txt", 4, 2, {"0", "1.5", "2", "3"},
      {"Game's own (3 km)", "1.5 x view distance", "2 x view distance", "3 x view distance"},
      "How far the game still prepares objects."},
-    {"Frame rate cap", "fps_cap.txt", 4, 2, {"0", "20", "30", "60"}, {"None", "20 fps", "30 fps", "60 fps"},
+    {"Frame rate cap", "fps_cap.txt", 5, 2, {"0", "20", "26", "30", "60"}, {"None", "20 fps", "26 fps", "30 fps", "60 fps"},
      "A steady rate can feel smoother than a varying one."},
     {"Fog in cutscenes", "cut_fog.txt", 2, 0, {"0", "1"}, {"Off", "On"},
      "Off shows the far city in cutscenes, which may slow them down."},
