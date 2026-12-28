@@ -8,7 +8,7 @@ endif()
 project(usm_vita C)
 include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
-set(VITA_APP_NAME "Ultimate Spider-Man")
+set(VITA_APP_NAME "Ultimate: Spider Man [FluxGl]")
 set(VITA_TITLEID "USMR00001")
 set(VITA_VERSION "01.10")
 
