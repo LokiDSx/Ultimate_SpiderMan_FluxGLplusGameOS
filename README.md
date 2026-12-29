@@ -68,6 +68,9 @@ Quick-time events (left/right click): L and R.
 Press **Settings** on the game's LiveArea page to change these. Each one is saved as a small text file in
 `ux0:data/usm/`, so you can also edit them by hand:
 
+Widescreen: the backbuffer is 960x544 (16:9), so the 3D view fills the screen (Hor+) and the 2D layer
+(health bar, radar, markers) is compressed to the 4:3 area so its proportions stay correct. No setting is needed.
+
 | File | Default | What it does |
 |---|---|---|
 | `density.txt` | `0.15` | People and traffic, 0..1 (`1` = as the PC game). The biggest speed setting. |
@@ -76,11 +79,12 @@ Press **Settings** on the game's LiveArea page to change these. Each one is save
 | `texture_max.txt` | `256` | Largest texture kept. `0` = full size. |
 | `dxt_native.txt` | `2` | World texture detail: `1` high, `2` medium, `3` low, `0` the older blurry path. |
 | `anim_half.txt` | `12` | Characters farther than this (metres) from Spider-Man animate every other frame. `0` = off. |
-| `build_cull.txt` | `2` | The game stops preparing objects past this many times the view distance. `0` = the game's own (3 km). |
+| `build_cull.txt` | `1.5` | The game stops preparing objects past this many times the view distance. `0` = the game's own (3 km). |
 | `fps_cap.txt` | `26` | Frame rate cap. `0` = none. `20`, `30` and `60` are held by the display, for even frames; others (like `26`) use a timer. |
 | `cut_fog.txt` | `0` | `1` keeps the fog in cutscenes. Faster, but hides the far city. |
 | `smoke.txt` | `2` | Particles drawn from big smoke and fire effects: `1` all, `2` every other one, `3` every third. |
 | `map_lod.txt` | `4` | How small (pixels) far boxes may get before they are dropped from the zoomed-out map and from heavy cutscenes. `0` = keep all. |
+| `world_lod.txt` | `5` | The same for small far meshes in the 3D view: those past 4/5 of the view distance under this many pixels are dropped. `0` = keep all. |
 | `language.txt` | `0` | `0` English, `1` French, `2` German, `3` Spanish, `4` Italian. See Languages. |
 
 For debugging only:

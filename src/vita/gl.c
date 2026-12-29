@@ -1,6 +1,6 @@
 /* the vitaGL renderer (USM_VITAGL builds): draws from the D3D9 state d3d9_null.c keeps. Shaders and fixed-function
-   state become CG programs (d3d_cg.c) cached by what decides their source. The 640x480 backbuffer is letterboxed on
-   the 960x544 screen; texture render targets are FBOs drawn upside down (u_flip). Not done yet: mip/cube targets, cube
+   state become CG programs (d3d_cg.c) cached by what decides their source. The backbuffer is now the Vita's native
+   960x544; texture render targets are FBOs drawn upside down (u_flip). Not done yet: mip/cube targets, cube
    textures, fixed-function lighting (vertex or material color only).
    Two threads: the game thread only records commands (the gl_* entry points at the bottom); the render thread, on
    core 1, runs them and is the only caller of vitaGL. Everything above the recording section runs there and reads
@@ -17,6 +17,9 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <vitaGL.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #if defined(USM_GAMEOS) && !defined(USM_VPC)
 #include "gameos_sdk.h"
 #endif
@@ -463,8 +466,20 @@ static void upload_(Res* r, uint32_t level, const uint8_t* p) {  /* a level, cop
         switch (f) {
         case 21: case 22: {  /* A8R8G8B8, X8R8G8B8: BGRA bytes */
             uint8_t* o = scratch(n * 4);
+#ifdef __ARM_NEON
+            uint32_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                uint8x8x4_t in = vld4_u8(p + 4 * i);
+                uint8x8_t a = (f == 22) ? vdup_n_u8(255) : in.val[3];
+                uint8x8x4_t outv = { in.val[2], in.val[1], in.val[0], a };
+                vst4_u8(o + 4 * i, outv);
+            }
+            for (; i < n; i++)
+                o[4 * i] = p[4 * i + 2], o[4 * i + 1] = p[4 * i + 1], o[4 * i + 2] = p[4 * i], o[4 * i + 3] = f == 22 ? 255 : p[4 * i + 3];
+#else
             for (uint32_t i = 0; i < n; i++)
                 o[4 * i] = p[4 * i + 2], o[4 * i + 1] = p[4 * i + 1], o[4 * i + 2] = p[4 * i], o[4 * i + 3] = f == 22 ? 255 : p[4 * i + 3];
+#endif
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, o);
             break;
         }
@@ -628,10 +643,9 @@ typedef struct {
     GLuint prog;
     GLint vc, pc, fix, m, mat, tf, aref, flip, fog, fogc;
     int used, id;
-    /* vertex constants: the vc[96] array (p->vc, skinning shaders) or, when d3d_cg.c declared only the ones the shader
-       reads, one uniform each: location and register */
-    uint8_t nvc, vcr[96];
-    GLint vcl[96];
+    /* vertex constants: the vc[] array d3d_cg.c declares (p->vc); p->vcr lists the registers it holds, in order: the
+       ones the shader reads, or all 96 in order for skinning (p->vcid). One upload of those rows */
+    uint8_t nvc, vcr[96], vcid;
     float (*sh)[4];  /* the last values sent to its uniforms (uni), allocated at first use */
 } Prog;
 static Prog g_progs[1024];
@@ -810,14 +824,13 @@ static Prog* program(const Key* k) {
         if (l >= 0) glUniform1i(l, i);
     }
     p->vc = glGetUniformLocation(pr, "vc"), p->pc = glGetUniformLocation(pr, "pc");
-    p->nvc = 0;
-    if (p->vc < 0)
-        for (int r = 0; r < 96; r++) {
-            char n[8];
-            snprintf(n, sizeof n, "vc_%d", r);
-            GLint l = glGetUniformLocation(pr, n);
-            if (l >= 0) p->vcl[p->nvc] = l, p->vcr[p->nvc++] = (uint8_t)r;
-        }
+    p->nvc = 0, p->vcid = 0;
+    if (p->vc >= 0 && k->vs) {
+        int n = cg_vc_map(obj_copy(k->vs, NULL), p->vcr);
+        p->nvc = (uint8_t)n;
+        p->vcid = n == 96;
+        for (int i = 0; i < n && p->vcid; i++) p->vcid = p->vcr[i] == i;
+    }
     p->fix = glGetUniformLocation(pr, "u_fix"), p->m = glGetUniformLocation(pr, "m");
     p->mat = glGetUniformLocation(pr, "u_mat"), p->tf = glGetUniformLocation(pr, "u_tf");
     p->aref = glGetUniformLocation(pr, "u_aref"), p->flip = glGetUniformLocation(pr, "u_flip");
@@ -1013,7 +1026,13 @@ __attribute__((hot)) static void draw_(const DrawCmd* d) {
     if (dbg >= 1 && dbg <= 4 && !to_backbuffer() && !rhw && d->n > 4) k.flags |= dbg << 3;  /* debug: 3D draws into targets */
 #endif
     DT(0);
-    Prog* p = program(&k);
+    static Key pk;  /* the previous draw's key and program: many draws repeat the previous one */
+    static Prog* pp;
+    static size_t pklen;
+    size_t klen = k.ps ? offsetof(Key, fp) : sizeof k;
+    Prog* p;
+    if (pp && pklen == klen && !memcmp(&pk, &k, klen)) p = pp;
+    else p = pp = program(&k), pk = k, pklen = klen;
     DT(1);
     /* the purple HUD messages ("NEW CITY GOALS!") never show on the Vita: they seem to go through small texture targets
        (387x143 ones appear and go around them). The first draw that samples each such target, for the log */
@@ -1084,8 +1103,14 @@ __attribute__((hot)) static void draw_(const DrawCmd* d) {
 #endif
     GC(GC_PROG, p->prog, 0, 0, 0, glUseProgram(p->prog));
     float v4[4];
-    if (p->vc >= 0) uni(p, 0, p->vc, 96, (const float*)st.vsc);
-    for (int i = 0; i < p->nvc; i++) uni(p, p->vcr[i], p->vcl[i], 1, (const float*)st.vsc[p->vcr[i]]);
+    if (p->vc >= 0 && p->nvc) {
+        if (p->vcid) uni(p, 0, p->vc, 96, (const float*)st.vsc);
+        else {
+            float vc[96][4];  /* the registers this shader reads, one upload */
+            for (int i = 0; i < p->nvc; i++) memcpy(vc[i], st.vsc[p->vcr[i]], 16);
+            uni(p, 0, p->vc, p->nvc, &vc[0][0]);
+        }
+    }
     if (p->pc >= 0) uni(p, U_PC, p->pc, 8, (const float*)st.psc);
     if (p->fix >= 0) {
         float vw = rhw ? (float)g_bw : (float)st.viewport[2], vh = rhw ? (float)g_bh : (float)st.viewport[3];
@@ -1170,7 +1195,7 @@ static SceUID g_sem_done, g_sem_job, g_render;
 static D3DState g_sent;  /* what the render thread's copy holds, as of the last command recorded */
 static uint32_t g_rl_frame;  /* frames presented (early cull, below) */
 uint32_t g_cmd_by[8];  /* command bytes recorded per type since the last report (d3d9_null.c) */
-static uint32_t g_far_n, g_drawn_n, g_deep_n;  /* draws left out / recorded / left out with 25% to spare, ever */
+static uint32_t g_far_n, g_drawn_n, g_deep_n, g_lod_n;  /* draws left out / recorded / left out with 25% to spare / dropped as tiny at the far end, ever */
 #define FLUSH_AT (6u << 20)  /* hand a buffer over early past this, so long loads don't pile up uploads */
 
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide(); }
@@ -1268,10 +1293,10 @@ static void* push(uint32_t type, uint32_t size) {
     return h + 1;
 }
 
-/* send the parts of the game's state the renderer reads that changed. The D3D setters mark 64-byte chunks (g_st_dirty):
-   only those are visited, through the bitmap, compared 16 bytes at a time (a matrix straddles two chunks, a render state
-   is one word), and a run of changed slices becomes one patch. Walking every chunk of every range was 8 us a draw, the
-   worker's biggest single cost. A chunk at a range's edge may carry neighbours along: harmless, g_rst is just a copy */
+/* send the parts of the game's state the renderer reads that changed. The D3D setters mark 16-byte slices (g_st_dirty):
+   only those are visited, through the bitmap, compared one slice each (a matrix row, a render state word), and a run of
+   changed slices becomes one patch. Walking every chunk of every range was 8 us a draw, the worker's biggest single
+   cost. A slice at a range's edge may carry neighbours along: harmless, g_rst is just a copy */
 static void send_patch(uint32_t a, uint32_t b) {
     const uint8_t* m = (const uint8_t*)g_main;
     uint32_t* q = push(C_PATCH, 8 + b - a);
@@ -1291,12 +1316,12 @@ static void patch_state(void) {
         {offsetof(D3DState, transform[256]), sizeof g_sent.transform[0]},
     };
     enum { NW = sizeof g_st_dirty / sizeof *g_st_dirty };
-    static uint32_t want[NW];  /* the chunks of R */
+    static uint32_t want[NW];  /* the slices of R */
     static int ready;
     if (!ready) {
         ready = 1;
         for (unsigned i = 0; i < sizeof R / sizeof *R; i++)
-            for (uint32_t c = R[i].off / 64; c * 64 < R[i].off + R[i].len; c++) want[c >> 5] |= 1u << (c & 31);
+            for (uint32_t c = R[i].off / 16; c * 16 < R[i].off + R[i].len; c++) want[c >> 5] |= 1u << (c & 31);
     }
     const uint32_t* m = (const uint32_t*)g_main;
     const uint32_t* s0 = (const uint32_t*)&g_sent;
@@ -1305,15 +1330,13 @@ static void patch_state(void) {
         uint32_t bits = g_st_dirty[w] & want[w];
         g_st_dirty[w] = 0;
         for (; bits; bits &= bits - 1) {
-            uint32_t o = (w * 32 + (uint32_t)__builtin_ctz(bits)) * 16;  /* in words */
-            for (uint32_t e = o + 16; o < e; o += 4) {
-                const uint32_t *x = m + o, *y = s0 + o;
-                if (x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3]) continue;
-                if (ra < rb && o * 4 == rb) rb += 16;
-                else {
-                    if (ra < rb) send_patch(ra, rb);
-                    ra = o * 4, rb = ra + 16;
-                }
+            uint32_t o = (w * 32 + (uint32_t)__builtin_ctz(bits)) * 4;  /* in words: one 16-byte slice */
+            const uint32_t *x = m + o, *y = s0 + o;
+            if (x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3]) continue;
+            if (ra < rb && o * 4 == rb) rb += 16;
+            else {
+                if (ra < rb) send_patch(ra, rb);
+                ra = o * 4, rb = ra + 16;
             }
         }
     }
@@ -1347,19 +1370,23 @@ void gl_init(uint32_t bw, uint32_t bh) {
     q[0] = bw, q[1] = bh;
 }
 /* The log, for frame spikes (an explosion took 1,000 draws to 3,500): what drew them, by target, view size and shaders */
-static struct { uint32_t rt, w, h, vs, ps, draws, tris; } g_sp[64];
-static uint32_t g_spn, g_sp_total;
+/* by target, view size and shaders: a hash table (a linear search over up to 64 kinds ran on every draw) */
+static struct { uint32_t rt, w, h, vs, ps, draws, tris; } g_sp[256];
+static uint32_t g_sp_total;
 static void spike_note(const D3DState* m, uint32_t n) {
-    uint32_t i, rt = m->rt[0];
+    uint32_t rt = m->rt[0], w = m->viewport[2], h = m->viewport[3], vs = m->vs, ps = m->ps;
     g_sp_total++;
-    for (i = 0; i < g_spn; i++)
-        if (g_sp[i].rt == rt && g_sp[i].vs == m->vs && g_sp[i].ps == m->ps && g_sp[i].w == m->viewport[2] && g_sp[i].h == m->viewport[3]) break;
-    if (i == g_spn) {
-        if (g_spn == 64) return;
-        g_spn++, g_sp[i].rt = rt, g_sp[i].vs = m->vs, g_sp[i].ps = m->ps, g_sp[i].w = m->viewport[2], g_sp[i].h = m->viewport[3];
-        g_sp[i].draws = g_sp[i].tris = 0;
+    uint32_t i = ((rt >> 4) * 2654435761u ^ (vs >> 4) * 40503u ^ (ps >> 4) * 9973u ^ w * 17u ^ h * 131u) & 255;
+    for (uint32_t s = 0; s < 256; s++, i = (i + 1) & 255) {
+        if (g_sp[i].rt == rt && g_sp[i].vs == vs && g_sp[i].ps == ps && g_sp[i].w == w && g_sp[i].h == h) {
+            g_sp[i].draws++, g_sp[i].tris += n;
+            return;
+        }
+        if (!g_sp[i].w) {  /* empty slot: open addressing, nothing is ever removed until the report */
+            g_sp[i].rt = rt, g_sp[i].vs = vs, g_sp[i].ps = ps, g_sp[i].w = w, g_sp[i].h = h, g_sp[i].draws = 1, g_sp[i].tris = n;
+            return;
+        }
     }
-    g_sp[i].draws++, g_sp[i].tris += n;
 }
 static void spike_check(void) {
     static float avg;
@@ -1370,7 +1397,7 @@ static void spike_check(void) {
         vlog("spike: %u draws (usual %.0f), by target:\n", g_sp_total, avg);
         for (int k = 0; k < 6; k++) {
             uint32_t b = ~0u, most = 0;
-            for (uint32_t i = 0; i < g_spn; i++)
+            for (uint32_t i = 0; i < 256; i++)
                 if (g_sp[i].draws > most) most = g_sp[i].draws, b = i;
             if (b == ~0u) break;
             vlog("  %u draws %u tris: target %x %ux%u vs %x ps %x\n", g_sp[b].draws, g_sp[b].tris, g_sp[b].rt, g_sp[b].w, g_sp[b].h, g_sp[b].vs, g_sp[b].ps);
@@ -1378,7 +1405,7 @@ static void spike_check(void) {
         }
     }
     avg = avg ? avg * 0.9f + g_sp_total * 0.1f : g_sp_total;
-    g_spn = g_sp_total = 0;
+    g_sp_total = 0, memset(g_sp, 0, sizeof g_sp);
 }
 void gl_present(void) {
     g_rl_frame++;
@@ -1484,6 +1511,23 @@ static float map_px(void) {
     return px;
 }
 static int map_view(const D3DState* m) { return !g_world_fog && (!m->rs[28] || g_cutscene) && main_view(m) && map_px() > 0; }
+/* World detail at the far end: a small static mesh whose projected radius is under this many pixels, deep in the fog,
+   is dropped (the map and the cutscenes already do this with map_lod.txt). 0 = off */
+extern uint32_t g_lod_n;  /* d3d9_null.c: the report */
+static float world_lod_px(void) {
+    static float px = -1;
+    if (px < 0) {
+        px = 5.0f;
+        FILE* f = fopen(USM_DIR "world_lod.txt", "r");
+        if (f) {
+            if (fscanf(f, "%f", &px) != 1 || px < 0) px = 5.0f;
+            fclose(f);
+        }
+        if (getenv("VPC_WORLD_LOD")) px = (float)atof(getenv("VPC_WORLD_LOD"));  /* vpc tests */
+        vlog("gl: world detail %.1f px (world_lod.txt; 0 = off)\n", px);
+    }
+    return px;
+}
 /* 1: wholly beyond the draw distance; 2: the camera is inside it and it reaches past the distance (the sky dome: no fog) */
 static int too_far(const D3DState* m, const Elem* e, int ne, Res* ib, const void* idx, int idx32, int count, int32_t base) {
     float far = far_dist();
@@ -1526,7 +1570,11 @@ static int too_far(const D3DState* m, const Elem* e, int ne, Res* ib, const void
     float d = w[0] * sp->c[0] + w[1] * sp->c[1] + w[2] * sp->c[2] + w[3], r = sp->r * sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
     if (map) {
         g_map_seen++;
-        float x[4], y[4], thr = g_cutscene ? 1200 : 2500, load = (float)g_map_load / thr;
+        float x[4], y[4], thr = g_cutscene ? 1200 : 2500;
+        /* the boxes offered so far this frame too: a frame that suddenly offers thousands (a cutscene, a new area)
+           starts cutting small ones at once instead of drawing every one of them first */
+        uint32_t offered = g_map_seen > g_map_load ? g_map_seen : g_map_load;
+        float load = (float)offered / thr;
         float px = load < 1 ? 0 : map_px() * (g_cutscene ? 1.5f : 1) * (load < 4 ? load : 4);  /* the more boxes, the coarser */
         memcpy(x, m->vsc[row - 3], 16), memcpy(y, m->vsc[row - 2], 16);
         float cx = x[0] * sp->c[0] + x[1] * sp->c[1] + x[2] * sp->c[2] + x[3], rx = sp->r * sqrtf(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
@@ -1538,7 +1586,23 @@ static int too_far(const D3DState* m, const Elem* e, int ne, Res* ib, const void
         return d > r && rx / d * m->viewport[2] < 2 * px && ry / d * m->viewport[3] < 2 * px;
     }
     if (d - r > far * 1.25f) g_deep_n++;  /* early cull: far enough that a few frames' late recheck can't show */
-    return d - r > far ? 1 : d - r < 0 && r > far ? 2 : 0;
+    if (d - r > far) return 1;
+    if (d - r < 0 && r > far) return 2;
+    /* a small mesh deep in the fog, under a few pixels on screen: its radius is at most 1 m (the 1.5 px of the first
+       version dropped nothing: a 0.75 m mesh at 3/4 of a 120 m view was already ~16 px wide), so nothing a player sees
+       goes missing, and a bad projection row can only drop such a tiny prop */
+    float wpx = world_lod_px();
+    if (wpx > 0 && row >= 3 && r < 2.0f && d > 0 && d - r > far * 0.8f) {
+        float x[4], y[4];
+        memcpy(x, m->vsc[row - 3], 16), memcpy(y, m->vsc[row - 2], 16);
+        float cx = x[0] * sp->c[0] + x[1] * sp->c[1] + x[2] * sp->c[2] + x[3], rx = sp->r * sqrtf(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+        float cy = y[0] * sp->c[0] + y[1] * sp->c[1] + y[2] * sp->c[2] + y[3], ry = sp->r * sqrtf(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]);
+        if (fabsf(cx) < 1e8f && fabsf(cy) < 1e8f && rx / d * m->viewport[2] < 2 * wpx && ry / d * m->viewport[3] < 2 * wpx) {
+            g_lod_n++;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ---- early cull: the render lists (77e190 / 77e220) call one draw callback per entry, ecx = the entry. An entry whose
@@ -1580,7 +1644,7 @@ int gl_rl_before(uint32_t entry, uint32_t fn, uint32_t* mark) {
     int hit = k->fn == fn && !memcmp(k->w, w, 12) && g_rl_frame - k->frame < 4;
     if (hit && early_on() != 2) return g_early++, 1;
     *mark = 1 + hit;  /* 2: check mode (early_cull.txt = 2) runs it anyway, to count skips that would have drawn */
-    mark[1] = g_far_n, mark[2] = g_drawn_n, mark[3] = g_deep_n;
+    mark[1] = g_far_n, mark[2] = g_drawn_n, mark[3] = g_deep_n, mark[4] = g_lod_n;
     return 0;
 }
 void gl_rl_after(uint32_t entry, uint32_t fn, const uint32_t* mark) {
@@ -1592,7 +1656,7 @@ void gl_rl_after(uint32_t entry, uint32_t fn, const uint32_t* mark) {
     }
     uint32_t w[3];
     Skip* k = skip_slot(entry, fn, w);
-    if (g_far_n != mark[1] && g_drawn_n == mark[2] && g_deep_n - mark[3] == g_far_n - mark[1]) k->fn = fn, memcpy(k->w, w, 12), k->frame = g_rl_frame;
+    if (g_far_n != mark[1] && g_drawn_n == mark[2] && g_deep_n - mark[3] + (g_lod_n - mark[4]) == g_far_n - mark[1]) k->fn = fn, memcpy(k->w, w, 12), k->frame = g_rl_frame;
     else if (k->fn == fn && !memcmp(k->w, w, 12)) k->fn = 0;
 }
 

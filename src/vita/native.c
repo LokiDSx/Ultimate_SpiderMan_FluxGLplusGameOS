@@ -514,10 +514,10 @@ static void call0(Ctx* w, void (*f)(Ctx*), uint32_t arg) {  /* a cdecl guest fun
 }
 static void* worker_main(void* arg) {
     (void)arg;
-    /* core 3 when GameOS/CapUnlocker unlocks it (it is ~17% busy), else core 2: the pipeline worker is the heaviest
-       CPU job (smoke, mesh copies), so it goes where the spare cycles are; core 2 stays as the fallback */
-    if (g_core3 && sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x80000) >= 0) { /* core 3 */ }
-    else sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x40000);  /* core 2 */
+    /* core 2: free the 4th core (CPU3) for sound, streaming I/O, movies and game threads. CPU2 (the 3rd core) was
+       idle (1%), so the heaviest CPU job (smoke, mesh copies) goes there; fall back to core 1 if CPU2 is unavailable */
+    if (sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x40000) < 0)
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x20000);  /* core 1 */
     g_wc = ctx_new(0x100000);
     g_wsp = g_wc->esp;
 #ifdef RC_PROFILE
@@ -779,6 +779,7 @@ static void quit_now(void) {
     void reg_flush(void);
     reg_flush();
     vlog("quit: leaving\n");
+    log_flush();
     sceKernelExitProcess(0);
 }
 void f_5e99d0(Ctx* c) {
@@ -1060,20 +1061,30 @@ void f_81c580(Ctx* c) {  /* cdecl */
     fo_81c580(c);
 }
 
-/* dst = a * b with the game's own 415a30, a and b as frame N saw them (worker) */
+/* out = A * B, what 415a30 computes: rows 0-2 as directions (48e900's dir3), row 3 as a point (pt3). Same float
+   operations in the same order as n_48e900, which 415a30 itself ends in, so the bits are the same */
+static inline void mul_affine(float* out, const float* A, const float* B) {
+    for (int r = 0; r < 4; r++) {
+        const float* a = A + 4 * r;
+        float L[4];
+        if (r < 3) {
+            mul_x(L, B, a[0]);
+            madd_x(L, B + 4, a[1]);
+        } else {
+            memcpy(L, B + 12, 16);
+            madd_x(L, B, a[0]);
+            madd_x(L, B + 4, a[1]);
+        }
+        tail(out + 4 * r, L, B + 8, a[2]);
+    }
+}
+/* dst = a * b, a and b as frame N saw them (worker), without the guest call into 415a30 */
 static void w_mul(Ctx* c, uint32_t dst, uint32_t a, uint32_t b) {
-    static uint32_t buf;  /* guest: A, B, {A*, B*} */
-    if (!buf) buf = G(guest_alloc(64 * 2 + 8));
-    float m[16];
-    read_mat(c, a, m, 16);
-    for (int i = 0; i < 16; i++) STF32(buf + 4 * i, m[i]);
-    read_mat(c, b, m, 16);
-    for (int i = 0; i < 16; i++) STF32(buf + 64 + 4 * i, m[i]);
-    ST32(buf + 128, buf), ST32(buf + 132, buf + 64);
-    uint32_t sp = c->esp, ecx = c->ecx;
-    c->esp -= 8, ST32(c->esp + 4, buf + 128), ST32(c->esp, 0), c->ecx = dst;
-    fo_415a30(c);
-    c->esp = sp, c->ecx = ecx;
+    float A[16], B[16], o[16];
+    read_mat(c, a, A, 16);
+    read_mat(c, b, B, 16);
+    mul_affine(o, A, B);
+    for (int i = 0; i < 16; i++) STF32(dst + 4 * i, o[i]);
 }
 /* 4db590 on the worker. Body-part (bone) world matrices are computed lazily while drawing, i.e. on the worker, from
    local matrices main's next tick is rewriting: mixing two frames is the "moogly" animation, and skipping it left
@@ -1163,24 +1174,21 @@ void f_55d780(Ctx* c) {
     fo_55d780(c);
 }
 
-/* 415a30: this = A * B (a 4x4 matrix, written whole): main saves the old one first while the worker draws */
+/* 415a30: this = A * B (a 4x4 matrix, written whole): main saves the old one first while the worker draws. Done
+   here in the helper's own float math instead of the guest call (bits identical to its 48e900 rows); A and B are read
+   as frame N saw them. Leaves eax = this, ecx = this + 0x30, edx = word 14, as the original does */
 void f_415a30(Ctx* c) {
+    uint32_t dst = c->ecx, pr = arg(c, 1);
 #ifndef RC_WTRACE
-    uint32_t dst = c->ecx;
     if (g_fgen && c == g_mc && dst - (c->esp - 0x100000) >= 0x200000) fork_save(dst);  /* not main's own stack */
-    if (g_fgen && c == g_wc) {  /* the worker multiplies frame N's A and B (private copies), not what main rewrites */
-        static uint32_t buf;
-        if (!buf) buf = G(guest_alloc(64 * 2 + 8));
-        uint32_t pr = arg(c, 1);
-        float m[16];
-        ldw(c, m, LD32(pr), 16);
-        for (int i = 0; i < 16; i++) STF32(buf + 4 * i, m[i]);
-        ldw(c, m, LD32(pr + 4), 16);
-        for (int i = 0; i < 16; i++) STF32(buf + 64 + 4 * i, m[i]);
-        ST32(buf + 128, buf), ST32(buf + 132, buf + 64), ST32(c->esp + 4, buf + 128);
-    }
 #endif
-    fo_415a30(c);
+    float A[16], Bm[16], o[16];
+    ldw(c, A, LD32(pr), 16);
+    ldw(c, Bm, LD32(pr + 4), 16);
+    mul_affine(o, A, Bm);
+    for (int i = 0; i < 16; i++) STF32(dst + 4 * i, o[i]);
+    c->eax = dst, c->ecx = dst + 0x30, c->edx = B(o[14]);
+    ret(c, 4);
 }
 
 /* 6c2e10: sets the pedestrian density (0x937ff0). The traffic manager 6d8610 recomputes the traffic density
@@ -1272,13 +1280,51 @@ void f_76dc30(Ctx* c) {  /* SetSamplerState(stage, type, value) through the game
     c->eax = k, c->ecx = s, c->edx = t;
     ret(c, 0);
 }
+void f_76b8c0(Ctx* c) {  /* set the 2D/HUD ortho matrix (copied to 0x971f00 + 0x14c) */
+    uint32_t m = arg(c, 1);
+    /* Widescreen: the 640x480 ortho matrix (1/320, -1/240) is compressed horizontally to the 4:3 area, so the 2D
+       layer (health bar, radar, markers) keeps its 4:3 proportions on the 16:9 screen */
+    if (m && LD32(m) == 0x3b4ccccdu && LD32(m + 0x14u) == 0xbb888889u) {
+        float a = LDF32(0x921e20u);
+        if (a <= 0.0f) a = 1.0f;
+        STF32(m, LDF32(m) / a);
+        STF32(m + 0x30u, LDF32(m + 0x30u) / a);
+    }
+    fo_76b8c0(c);
+}
+void f_7719d0(Ctx* c) {  /* SetIndices(ib) if changed + DrawIndexedPrimitive(type, base=0, min=g, num=count, start, primCount) */
+    uint32_t type = arg(c, 1), ib = arg(c, 2), startIndex = arg(c, 3), count = arg(c, 4), numv = arg(c, 5);
+    if (st.ib != ib || (g_wbusy && c != g_wc)) { fo_7719d0(c); return; }
+    uint32_t primCount;
+    switch (type) {
+        case 1: primCount = count; break;
+        case 2: primCount = count >> 1; break;
+        case 3: primCount = count - 1; break;
+        case 4: { uint64_t p = (uint64_t)0xaaaaaaabu * count; primCount = (uint32_t)(p >> 33); } break;
+        case 5: primCount = count - 2; break;
+        default: primCount = 0; break;
+    }
+    if (st.ib) {
+        Res* ibr = res(st.ib);
+        int i32 = ibr->fmt == 102;
+        if (ibr->bits[0]) gl_draw(type, primCount, NULL, 0,
+            (const uint8_t*)ibr->bits[0] + startIndex * (i32 ? 4 : 2), i32,
+            0, LD32(0x9729b0u), numv);
+    }
+    c->eax = 0, c->ecx = type, c->edx = LD32(0x9729b0u);
+    ret(c, 0);
+}
 /* 401110: cdecl (out, a, b): out = a + b, the 4 lanes */
 void f_401110(Ctx* c) {
     uint32_t out = arg(c, 1), a = arg(c, 2), b = arg(c, 3);
+#ifdef __ARM_NEON
+    vst1q_f32((float*)(uintptr_t)RC_P(out), vaddq_f32(vld1q_f32((const float*)(uintptr_t)RC_P(a)), vld1q_f32((const float*)(uintptr_t)RC_P(b))));
+#else
     float x[4], y[4];
     ldv(x, a), ldv(y, b);
     for (int i = 0; i < 4; i++) x[i] += y[i];
     stv(out, x);
+#endif
     c->eax = out, c->ecx = b;
     ret(c, 0);
 }

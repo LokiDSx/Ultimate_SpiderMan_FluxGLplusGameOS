@@ -152,7 +152,7 @@ static void buf_GetDesc(Ctx* c) {  /* D3DVERTEXBUFFER_DESC {Format, Type, Usage,
 static const ShimDef buf_impl[] = {{"Lock", buf_Lock}, {"Unlock", res_Unlock}, {"GetDesc", buf_GetDesc}, {NULL, NULL}};
 
 D3DState st;  /* the device state (see the state section below) */
-uint32_t g_st_dirty[(sizeof(D3DState) / 64 + 32) / 32];
+uint32_t g_st_dirty[(sizeof(D3DState) / 16 + 32) / 32];
 
 /* a Set* that changes nothing returns at once (nothing marked dirty, nothing recorded); profile builds count it
    against its shim (shims.c shim_dump) */
@@ -409,13 +409,12 @@ static void cap_density(void) {
     for (unsigned i = 0; i < 3; i++)
         if (LDF32(at[i]) > cap) STF32(at[i], cap);
 }
-/* 16:9 without stretching: the game's 3D camera works on a fixed 640x480 virtual screen (0x76e020/0x76e030), so its
-   aspect is always 4:3 times the pixel-aspect setting at 0x921e20 (1.0; setter 0x540070, which flags the camera for a
-   recompute with 0x95c1ea). That setting corrects it for the real backbuffer: same horizontal field of view, a little
-   less vertically (less to draw, too). The 2D layout keeps its 640x480 coordinates. */
+/* Widescreen: the backbuffer is now the Vita's native 960x544 (16:9). The 3D camera's pixel aspect at 0x921e20 is set
+   to (backbuffer aspect)/(4/3) so the view fills 16:9 without stretching. The 2D layout keeps its 4:3 coordinates and
+   is compressed to the 4:3 area by f_76b8c0. */
 static uint32_t g_bbw, g_bbh;
 uint32_t g_tris;    /* triangles recorded (gl.c), the report */
-uint32_t g_culled;  /* draws gl.c left out, beyond the draw distance (the report) */
+uint32_t g_culled, g_lod_n;  /* draws gl.c left out (beyond the draw distance / far and tiny), the report */
 uint32_t g_early;   /* render-list entries gl.c skipped before their draws (early cull) */
 static void fix_aspect(void) {
     if (!g_bbw || !g_bbh) return;
@@ -424,12 +423,12 @@ static void fix_aspect(void) {
 }
 /* Build-time cull: the entity pass 540380 (render-list build, core 0) keeps entities within sqrt(0x921f0c) = 3000 m
    (camera above 50 m) or sqrt(0x921f10) = 1700 m of the camera (xz distance to the entity origin), far past the fog.
-   While the fogged world view is up both are capped at draw distance x ux0:data/usm/build_cull.txt (default 2; 0 =
+   While the fogged world view is up both are capped at draw distance x ux0:data/usm/build_cull.txt (default 1.5; 0 =
    off); the map and cutscenes get the game's values back. Only 540380 reads them. */
 static void cap_build_dist(void) {
     static float mult = -1, hi, lo;
     if (mult < 0) {
-        mult = 2;
+        mult = 1.5f;
         FILE* f = fopen(USM_DIR "build_cull.txt", "r");
         if (f) {
             if (fscanf(f, "%f", &mult) != 1 || mult < 0) mult = 2;
@@ -511,16 +510,16 @@ static void dev_Present(Ctx* c) {
         /* game thread: recording draws and uploads, waiting for the render thread, the rest is the game; the render
            thread's busy time and its share inside vitaGL's glDraw* */
 
-        vlog("frame %u: %.1f fps (%.1f ms, worst %.0f: record %.1f, upload %.1f, wait %.1f, game %.1f; render thread %.1f, vitaGL %.1f), %.0f draws (%.0f beyond the draw distance, %.0f entries skipped early), %u people %u cars, %.1f uploads, %.1f buffers (%.0f KB), heap %u MB (game %u, textures %u, buffers %u, commands %u, other %d), copied %.0f draws (%.0f KB), vitaGL free %u MB VRAM %u MB RAM\n",
+        vlog("frame %u: %.1f fps (%.1f ms, worst %.0f: record %.1f, upload %.1f, wait %.1f, game %.1f; render thread %.1f, vitaGL %.1f), %.0f draws (%.0f beyond the draw distance, %.0f far and tiny, %.0f entries skipped early), %u people %u cars, %.1f uploads, %.1f buffers (%.0f KB), heap %u MB (game %u, textures %u, buffers %u, commands %u, other %d), copied %.0f draws (%.0f KB), vitaGL free %u MB VRAM %u MB RAM\n",
              g_frames, 1000.0 / ms, ms, worst / 1000.0, g_draw_us / 1000.0 / f, g_upload_us / 1000.0 / f, g_swap_us / 1000.0 / f,
-             ms - (g_draw_us + g_upload_us + g_swap_us) / 1000.0 / f, g_render_us / 1000.0 / f, g_glcall_us / 1000.0 / f, g_draws / f, g_culled / f, g_early / f, LD32(0x96c9cc), LD32(0x96c9ec) + LD32(0x96c9f0), g_uploads / f,
+             ms - (g_draw_us + g_upload_us + g_swap_us) / 1000.0 / f, g_render_us / 1000.0 / f, g_glcall_us / 1000.0 / f, g_draws / f, g_culled / f, g_lod_n / f, g_early / f, LD32(0x96c9cc), LD32(0x96c9ec) + LD32(0x96c9f0), g_uploads / f,
              g_buf_uploads / f, g_buf_bytes / 1024.0 / f, (unsigned)(mallinfo().uordblks >> 20), g_game_bytes >> 20, g_tex_bytes >> 20, g_vbuf_bytes >> 20, g_cmd_bytes >> 20,
              (int)((mallinfo().uordblks - g_game_bytes - g_tex_bytes - g_vbuf_bytes - g_cmd_bytes) >> 20),
              g_client_draws / f, g_client_bytes / 1024.0 / f, gl_mem_free_mb(0), gl_mem_free_mb(1));
 #ifdef USM_VITAGL
         extern uint64_t g_present_us;
         extern uint64_t g_tex_live;
-        vlog("render thread: %.1f ms/frame busy, %.1f in the frame cap and swap; %.0f triangles/frame, textures %u MB in GL\n", (g_render_us - g_present_us) / 1000.0 / f, g_present_us / 1000.0 / f, g_tris / f, (uint32_t)(g_tex_live >> 20));
+        vlog("render thread: %.1f ms/frame busy, %.1f in the frame cap and swap; %.0f triangles/frame, textures %u MB in GL\n", (g_render_us > g_present_us ? g_render_us - g_present_us : 0) / 1000.0 / f, g_present_us / 1000.0 / f, g_tris / f, (uint32_t)(g_tex_live >> 20));
         g_present_us = 0;
         extern uint64_t g_dt[5];
         vlog("draw time ms/frame: setup %.1f program %.1f uniforms %.1f textures %.1f rest %.1f\n", g_dt[0] / 1000.0 / f, g_dt[1] / 1000.0 / f, g_dt[2] / 1000.0 / f, g_dt[3] / 1000.0 / f, g_dt[4] / 1000.0 / f);
@@ -536,7 +535,7 @@ static void dev_Present(Ctx* c) {
 #endif
         if (worst > 100000) vlog("worst frame %.0f ms: %u texture uploads, %u KB buffers, %u draws\n", worst / 1000.0, w_up, w_buf >> 10, w_dr);
         up0 = buf0 = dr0 = 0;
-        g_last = t, n = 0, worst = 0, g_tris = 0, g_culled = 0, g_early = 0, g_draws = g_uploads = g_buf_uploads = g_buf_bytes = g_client_draws = g_client_bytes = 0, g_draw_us = g_upload_us = g_swap_us = g_glcall_us = g_render_us = 0;
+        g_last = t, n = 0, worst = 0, g_tris = 0, g_culled = g_lod_n = 0, g_early = 0, g_draws = g_uploads = g_buf_uploads = g_buf_bytes = g_client_draws = g_client_bytes = 0, g_draw_us = g_upload_us = g_swap_us = g_glcall_us = g_render_us = 0;
     }
     gl_present();
     c->eax = 0;
@@ -817,7 +816,7 @@ static void d3d_CheckDeviceMultiSampleType(Ctx* c) {  /* (adapter, type, format,
 static void d3d_CreateDevice(Ctx* c) {  /* (adapter, type, hwnd, flags, pp, ppDevice) */
     uint32_t pp = ARG(5);
     vlog("CreateDevice %ux%u format %u, flags %x\n", LD32(pp), LD32(pp + 4), LD32(pp + 8), ARG(4));
-    if (!LD32(pp)) ST32(pp, W), ST32(pp + 4, HGT);
+    ST32(pp, W), ST32(pp + 4, HGT);
     g_bbw = LD32(pp), g_bbh = LD32(pp + 4);
     g_backbuffer = new_surface(LD32(pp), LD32(pp + 4), FMT_X8R8G8B8);
     g_depth = new_surface(LD32(pp), LD32(pp + 4), FMT_D24S8);

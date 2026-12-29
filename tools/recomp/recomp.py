@@ -29,7 +29,8 @@ NATIVE = {int(l.split()[0], 16) for l in open(os.path.join(os.path.dirname(os.pa
           if l.strip() and l[0] != '#'}
 # natives that keep the MSVC convention (src/vita/native.c math helpers: stack args and ecx in, eax/ecx/edx out); the
 # others (pipeline fences, pass-throughs) count as reading and changing every register
-NATIVE_ABI = {0x411a50, 0x504270, 0x413530, 0x4126e0, 0x413e90, 0x4139a0, 0x414360, 0x48e900, 0x507130, 0x822160}
+NATIVE_ABI = {0x411a50, 0x504270, 0x413530, 0x4126e0, 0x413e90, 0x4139a0, 0x414360, 0x48e900, 0x507130, 0x822160,
+              0x7719d0, 0x76b8c0}
 # per-thread globals (tools/recomp/tls.txt: address size): a fixed-address access inside one becomes c->tls[k] + offset
 TLS_ROWS = [l.split() for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tls.txt')) if l.strip() and l[0] != '#']
 TLS = [(int(r[0], 16), int(r[1], 16)) for r in TLS_ROWS]

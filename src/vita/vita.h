@@ -50,6 +50,7 @@ extern int g_core3;
 int aux_cpu_mask(void);                       /* 0x80000 when core 3 is usable, else 0 */
 int pin_core3(const char* what);              /* moves the calling thread to core 3 (else core 1); logs it */
 void vlog(const char* fmt, ...);
+void log_flush(void);
 void vcrash(const char* fmt, ...);  /* rt_vita.c: vlog + ux0:data/usm/crash.txt, always */
 int log_on(void);  /* debug.txt there: log.txt and the speed report */
 void* guest_alloc(uint32_t n);  /* zeroed, 16-aligned, never freed: TEB, stacks, COM objects */

@@ -12,6 +12,9 @@ extern void (*cg_log)(const char* fmt, ...);
 uint32_t cg_inputs(const uint32_t* tok, uint8_t usage[16], uint8_t index[16]);
 char* cg_vertex(const uint32_t* tok, uint32_t swz, uint32_t sizes);
 int cg_wrow(const uint32_t* tok);
+/* vertex constants a shader reads, in the order cg_vertex packs them into its vc[] array (96 in order for a shader
+   that indexes vc[a0 + n]); returns the count */
+int cg_vc_map(const uint32_t* tok, uint8_t regs[96]);
 char* cg_pixel(const uint32_t* tok, uint32_t afunc);
 
 /* fixed function. Locations: 0 position, 1 diffuse, 2 specular, 3-6 texcoords 0-3. rhw: pre-transformed position;

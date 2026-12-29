@@ -14,6 +14,7 @@ uint8_t* rc_guest;
 void (*rc_on_trap)(uint32_t at);
 
 static FILE* g_log;
+static uint32_t g_log_pending;  /* bytes written since the last flush */
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* log.txt (and the speed report) only when ux0:data/usm/debug.txt exists; vpc always logs */
@@ -31,6 +32,15 @@ int log_on(void) {
     return on;
 }
 
+/* A flush of the log to the memory card pauses the caller for ~30 ms (measured: one write per line made every
+   report a 150 ms frame in the debug log). Lines wait in the C library buffer and go out in one write when 16 KB
+   have built up, at a crash, and at a normal quit */
+#define LOG_FLUSH_AT (16u << 10)
+void log_flush(void) {
+    pthread_mutex_lock(&g_log_lock);
+    if (g_log) fflush(g_log), g_log_pending = 0;
+    pthread_mutex_unlock(&g_log_lock);
+}
 void vlog(const char* fmt, ...) {
     if (!log_on()) return;
     pthread_mutex_lock(&g_log_lock);
@@ -41,9 +51,10 @@ void vlog(const char* fmt, ...) {
     if (g_log) {
         va_list ap;
         va_start(ap, fmt);
-        vfprintf(g_log, fmt, ap);
+        int n = vfprintf(g_log, fmt, ap);
         va_end(ap);
-        fflush(g_log);
+        if (n > 0) g_log_pending += (uint32_t)n;
+        if (g_log_pending >= LOG_FLUSH_AT) fflush(g_log), g_log_pending = 0;
     }
     pthread_mutex_unlock(&g_log_lock);
 }
@@ -197,6 +208,7 @@ void vcrash(const char* fmt, ...) {
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     vlog("%s", buf);
+    log_flush();
     FILE* f = fopen(USM_DIR "crash.txt", "a");
     if (f) fprintf(f, "%s", buf), fclose(f);
 }
@@ -272,7 +284,7 @@ __attribute__((hot)) void rc_call(Ctx* c, uint32_t target, uint32_t ret) {
 #ifdef USM_VITAGL
     /* the render lists' entry callbacks (77e190 / 77e220, ecx = the entry): gl.c's early cull */
     int rl = ret == 0x77e206u || ret == 0x77e296u;
-    uint32_t mark[4], entry = c->ecx;
+    uint32_t mark[6], entry = c->ecx;
     if (rl && gl_rl_before(entry, target, mark)) return;
 #ifdef USM_DEBUG
     if (target == 0x406350 && getenv("VPC_PROBE")) {

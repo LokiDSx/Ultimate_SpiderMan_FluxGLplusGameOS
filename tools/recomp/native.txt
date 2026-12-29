@@ -44,3 +44,5 @@
 76dc30 sampler state through the game's cache (nothing to do when unchanged)
 401110 vector add
 6bc150 nearest entity to the hero (same search for every car in a tick)
+7719d0 SetIndices + DrawIndexedPrimitive (index buffer cache, native draw)
+76b8c0 HUD ortho matrix: widescreen squeeze of the 4:3 2D layer before the game copies it

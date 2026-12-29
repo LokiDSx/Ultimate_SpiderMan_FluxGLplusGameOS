@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
@@ -80,15 +83,67 @@ static inline uint8_t clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_
 /* Y, U, V planes (BT.601, video range) to 32-bit BGRx, w x h */
 static void yuv_to_bgrx(const uint8_t* Y, const uint8_t* U, const uint8_t* V, uint32_t w, uint32_t h, uint8_t* out) {
     uint32_t cw = (w + 1) / 2;
+#ifdef __ARM_NEON
     for (uint32_t y = 0; y < h; y++) {
         uint32_t* o = (uint32_t*)(out + y * w * 4);
         const uint8_t *yr = Y + y * w, *ur = U + (y / 2) * cw, *vr = V + (y / 2) * cw;
+        uint32_t x = 0;
+        for (; x + 8 <= w; x += 8) {
+            uint8x8_t vy8 = vld1_u8(yr + x);
+            uint8_t uu[8], vv[8];
+            for (int k = 0; k < 4; k++) { uu[2*k] = uu[2*k+1] = ur[x/2 + k]; vv[2*k] = vv[2*k+1] = vr[x/2 + k]; }
+            uint8x8_t vu8 = vld1_u8(uu), vv8 = vld1_u8(vv);
+            int16x8_t y16 = vreinterpretq_s16_u16(vmovl_u8(vy8));
+            int16x8_t u16 = vreinterpretq_s16_u16(vmovl_u8(vu8));
+            int16x8_t v16 = vreinterpretq_s16_u16(vmovl_u8(vv8));
+            int32x4_t yl = vmovl_s16(vget_low_s16(y16)), yh = vmovl_s16(vget_high_s16(y16));
+            int32x4_t ul = vmovl_s16(vget_low_s16(u16)), uh = vmovl_s16(vget_high_s16(u16));
+            int32x4_t vl = vmovl_s16(vget_low_s16(v16)), vh = vmovl_s16(vget_high_s16(v16));
+            const int32x4_t c16 = vdupq_n_s32(16), c128 = vdupq_n_s32(128), c255 = vdupq_n_s32(255);
+            yl = vsubq_s32(yl, c16); yh = vsubq_s32(yh, c16);
+            ul = vsubq_s32(ul, c128); uh = vsubq_s32(uh, c128);
+            vl = vsubq_s32(vl, c128); vh = vsubq_s32(vh, c128);
+            int32x4_t Cl = vmulq_n_s32(yl, 298), Ch = vmulq_n_s32(yh, 298);
+            int32x4_t Bl = vaddq_s32(vaddq_s32(Cl, vmulq_n_s32(ul, 516)), c128);
+            int32x4_t Bh = vaddq_s32(vaddq_s32(Ch, vmulq_n_s32(uh, 516)), c128);
+            Bl = vshrq_n_s32(Bl, 8); Bh = vshrq_n_s32(Bh, 8);
+            Bl = vmaxq_s32(vminq_s32(Bl, c255), vdupq_n_s32(0));
+            Bh = vmaxq_s32(vminq_s32(Bh, c255), vdupq_n_s32(0));
+            int32x4_t Gl = vaddq_s32(vaddq_s32(vsubq_s32(Cl, vmulq_n_s32(ul, 100)), vmulq_n_s32(vl, -208)), c128);
+            int32x4_t Gh = vaddq_s32(vaddq_s32(vsubq_s32(Ch, vmulq_n_s32(uh, 100)), vmulq_n_s32(vh, -208)), c128);
+            Gl = vshrq_n_s32(Gl, 8); Gh = vshrq_n_s32(Gh, 8);
+            Gl = vmaxq_s32(vminq_s32(Gl, c255), vdupq_n_s32(0));
+            Gh = vmaxq_s32(vminq_s32(Gh, c255), vdupq_n_s32(0));
+            int32x4_t Rl = vaddq_s32(vaddq_s32(Cl, vmulq_n_s32(vl, 409)), c128);
+            int32x4_t Rh = vaddq_s32(vaddq_s32(Ch, vmulq_n_s32(vh, 409)), c128);
+            Rl = vshrq_n_s32(Rl, 8); Rh = vshrq_n_s32(Rh, 8);
+            Rl = vmaxq_s32(vminq_s32(Rl, c255), vdupq_n_s32(0));
+            Rh = vmaxq_s32(vminq_s32(Rh, c255), vdupq_n_s32(0));
+            uint32x4_t ol = vorrq_u32(vorrq_u32(vreinterpretq_u32_s32(Bl), vshlq_n_u32(vreinterpretq_u32_s32(Gl), 8)),
+                                    vorrq_u32(vshlq_n_u32(vreinterpretq_u32_s32(Rl), 16), vdupq_n_u32(0xff000000u)));
+            uint32x4_t oh = vorrq_u32(vorrq_u32(vreinterpretq_u32_s32(Bh), vshlq_n_u32(vreinterpretq_u32_s32(Gh), 8)),
+                                    vorrq_u32(vshlq_n_u32(vreinterpretq_u32_s32(Rh), 16), vdupq_n_u32(0xff000000u)));
+            vst1q_u32(o + x, ol);
+            vst1q_u32(o + x + 4, oh);
+        }
+        for (; x < w; x++) {
+            int C = 298 * (yr[x] - 16), u = ur[x / 2] - 128, v = vr[x / 2] - 128;
+            o[x] = clamp8((C + 516 * u + 128) >> 8) | clamp8((C - 100 * u - 208 * v + 128) >> 8) << 8 |
+                   (uint32_t)clamp8((C + 409 * v + 128) >> 8) << 16 | 0xff000000u;
+        }
+    }
+#else
+    uint32_t cw2 = (w + 1) / 2;
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t* o = (uint32_t*)(out + y * w * 4);
+        const uint8_t *yr = Y + y * w, *ur = U + (y / 2) * cw2, *vr = V + (y / 2) * cw2;
         for (uint32_t x = 0; x < w; x++) {
             int C = 298 * (yr[x] - 16), u = ur[x / 2] - 128, v = vr[x / 2] - 128;
             o[x] = clamp8((C + 516 * u + 128) >> 8) | clamp8((C - 100 * u - 208 * v + 128) >> 8) << 8 |
                    (uint32_t)clamp8((C + 409 * v + 128) >> 8) << 16 | 0xff000000u;
         }
     }
+#endif
 }
 static void decode(AVCodecContext* cx, const uint8_t* p, uint32_t n, int video) {
     AVPacket* pk = av_packet_alloc();
@@ -198,7 +253,7 @@ static AVCodecContext* codec(enum AVCodecID id, uint32_t tag, uint32_t extra) {
         cx->thread_count = 2;  /* use the 4th core for slice decoding when it is unlocked */
         cx->thread_type = FF_THREAD_SLICE;
     } else cx->sample_rate = g_arate, av_channel_layout_default(&cx->ch_layout, g_aflags & 0x2000 ? 2 : 1),
-           cx->thread_count = 2;
+           cx->thread_count = 1;
     if (avcodec_open2(cx, d, NULL) < 0) avcodec_free_context(&cx);
     return cx;
 }
@@ -289,15 +344,13 @@ static void copy_picture(uint32_t dest, uint32_t pitch, uint32_t height) {
         } else {
             uint32_t cw = (g_w + 1) / 2;
             const uint8_t *Y = g_ring[s], *U = Y + g_w * g_h, *V = U + cw * ((g_h + 1) / 2);
-            for (uint32_t y = 0; y < g_h; y++) {
-                uint32_t* out = (uint32_t*)H(dest + y * pitch);
-                const uint8_t *yr = Y + y * g_w, *ur = U + (y / 2) * cw, *vr = V + (y / 2) * cw;
-                for (uint32_t x = 0; x < g_w; x++) {
-                    int C = 298 * (yr[x] - 16), u = ur[x / 2] - 128, v = vr[x / 2] - 128;
-                    out[x] = clamp8((C + 516 * u + 128) >> 8) | clamp8((C - 100 * u - 208 * v + 128) >> 8) << 8 |
-                             (uint32_t)clamp8((C + 409 * v + 128) >> 8) << 16 | 0xff000000u;
-                }
-            }
+            // convert into a temporary BGRx buffer, then copy rows (pitch may differ)
+            static uint8_t* tmp;
+            static uint32_t tmpcap;
+            uint32_t need = g_w * g_h * 4;
+            if (need > tmpcap) { free(tmp); tmp = malloc(tmpcap = need); }
+            yuv_to_bgrx(Y, U, V, g_w, g_h, tmp);
+            for (uint32_t y = 0; y < g_h; y++) memcpy(H(dest + y * pitch), tmp + y * g_w * 4, g_w * 4);
         }
     }
     pthread_mutex_lock(&g_mlock);

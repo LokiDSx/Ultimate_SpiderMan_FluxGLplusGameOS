@@ -2,8 +2,8 @@
 #pragma once
 #include "com.h"
 
-#define W 640
-#define HGT 480
+#define W 960
+#define HGT 544
 #define FMT_X8R8G8B8 22
 #define FMT_D24S8 75
 
@@ -48,13 +48,13 @@ typedef struct {
     float transform[512][16];
 } D3DState;
 extern D3DState st;
-/* 64-byte chunks of st written since gl.c last sent them: every writer marks what it wrote, so the per-draw state
+/* 16-byte slices of st written since gl.c last sent them: every writer marks what it wrote, so the per-draw state
    patch compares only those (pointers outside st are ignored, so helpers can mark whatever slot they get) */
-extern uint32_t g_st_dirty[(sizeof(D3DState) / 64 + 32) / 32];
+extern uint32_t g_st_dirty[(sizeof(D3DState) / 16 + 32) / 32];
 static inline void st_dirty(const void* p, uint32_t n) {
     uintptr_t o = (uintptr_t)p - (uintptr_t)&st;
     if (o >= sizeof st || !n) return;
-    for (uintptr_t c = o / 64, e = (o + n - 1) / 64; c <= e; c++) g_st_dirty[c >> 5] |= 1u << (c & 31);
+    for (uintptr_t c = o / 16, e = (o + n - 1) / 16; c <= e; c++) g_st_dirty[c >> 5] |= 1u << (c & 31);
 }
 #define ST_DIRTY(f) st_dirty(&(f), sizeof(f))
 extern uint32_t g_backbuffer;

@@ -5,8 +5,8 @@
 
 #define S(i) ((char*)H(ARG(i)))
 #define HWND_MAIN 0x2000u
-#define SCREEN_W 640
-#define SCREEN_H 480
+#define SCREEN_W 960
+#define SCREEN_H 544
 
 static uint32_t g_wndproc;
 static void RegisterClassExA_(Ctx* c) { g_wndproc = LD32(ARG(0) + 8); c->eax = 0xc000; }  /* WNDCLASSEX.lpfnWndProc */

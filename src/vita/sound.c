@@ -30,9 +30,12 @@ typedef struct {
        game refills late; rather than wrap around and replay the old half (a repeating line), the mixer waits */
     int stream;
     int64_t fresh;
+    int mix_slot;  /* index in the mixer's active list, -1 when not playing */
 } Buf;
 static Buf* g_bufs[MAX_BUFS];
 static uint32_t g_waits;  /* mixer steps a stream had to wait for the game (the log) */
+static Buf* g_playidx[MAX_BUFS];
+static int g_nplay;
 static pthread_mutex_t g_mix = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t vt_ds, vt_buf, vt_listener, vt_3dbuf, vt_notify;
 static uint32_t g_listener;
@@ -58,8 +61,8 @@ static int mixer(SceSize args, void* argp) {
     for (;;) {
         memset(acc, 0, sizeof acc);
         pthread_mutex_lock(&g_mix);
-        for (int i = 0; i < MAX_BUFS; i++) {
-            Buf* b = g_bufs[i];
+        for (int i = 0; i < g_nplay; i++) {
+            Buf* b = g_playidx[i];
             if (!b || !b->playing || !b->data) continue;
             uint32_t fb = frame_bytes(b), frames = b->bytes / fb;
             double step = (double)b->freq / RATE;
@@ -82,10 +85,10 @@ static int mixer(SceSize args, void* argp) {
                 uint32_t before = (uint32_t)b->pos;
                 b->pos += step;
                 if (b->stream) b->fresh -= (int64_t)((uint32_t)b->pos - before) * fb;
-                if (b->pos >= frames) {
-                    if (b->looping) b->pos -= frames;
-                    else b->playing = 0, b->pos = 0;
-                }
+                                 if (b->pos >= frames) {
+                     if (b->looping) b->pos -= frames;
+                     else { b->playing = 0, b->pos = 0; if (b->mix_slot >= 0) { int s = b->mix_slot; g_playidx[s] = g_playidx[--g_nplay]; if (s < g_nplay) g_playidx[s]->mix_slot = s; b->mix_slot = -1; i--; } }
+                 }
             }
         }
         pthread_mutex_unlock(&g_mix);
@@ -127,10 +130,26 @@ static void b_Play(Ctx* c) {  /* (reserved, priority, flags) */
     Buf* b = buf(c);
     pthread_mutex_lock(&g_mix);
     b->looping = ARG(3) & 1, b->playing = 1;
+    if (b->mix_slot < 0 && g_nplay < MAX_BUFS) {
+        b->mix_slot = g_nplay;
+        g_playidx[g_nplay++] = b;
+    }
     pthread_mutex_unlock(&g_mix);
     c->eax = 0;
 }
-static void b_Stop(Ctx* c) { buf(c)->playing = 0; c->eax = 0; }
+static void b_Stop(Ctx* c) {
+    Buf* b = buf(c);
+    pthread_mutex_lock(&g_mix);
+    b->playing = 0;
+    if (b->mix_slot >= 0) {
+        int s = b->mix_slot;
+        g_playidx[s] = g_playidx[--g_nplay];
+        if (s < g_nplay) g_playidx[s]->mix_slot = s;
+        b->mix_slot = -1;
+    }
+    pthread_mutex_unlock(&g_mix);
+    c->eax = 0;
+}
 static void b_GetStatus(Ctx* c) { Buf* b = buf(c); ST32(ARG(1), b->playing ? (b->looping ? 5 : 1) : 0); c->eax = 0; }
 static void b_GetCurrentPosition(Ctx* c) {  /* (play, write) */
     Buf* b = buf(c);
@@ -270,6 +289,12 @@ static void b_Release(Ctx* c) {
     for (int i = 0; i < MAX_BUFS; i++)
         if (g_bufs[i] == b) g_bufs[i] = NULL;
     b->playing = 0;
+    if (b->mix_slot >= 0) {
+        int s = b->mix_slot;
+        g_playidx[s] = g_playidx[--g_nplay];
+        if (s < g_nplay) g_playidx[s]->mix_slot = s;
+        b->mix_slot = -1;
+    }
     int last = b->dref && !--*b->dref;  /* under the lock: buffers sharing data may be released from two threads */
     uint8_t* data = b->data;
     int* dref = b->dref;
@@ -289,6 +314,7 @@ static uint32_t new_buf(uint8_t* data, int* dref, uint32_t bytes, uint32_t freq,
     gains(b);
     b->obj = com_new(vt_buf, 16);
     ST32(b->obj + 8, G(b));
+    b->mix_slot = -1;
     pthread_mutex_lock(&g_mix);
     for (int i = 0; i < MAX_BUFS; i++)
         if (!g_bufs[i] || (!g_bufs[i]->playing && LD32(g_bufs[i]->obj + 4) == 0)) { g_bufs[i] = b; break; }

@@ -249,6 +249,23 @@ uint32_t cg_inputs(const uint32_t* tok, uint8_t usage[16], uint8_t index[16]) {
     return mask;
 }
 
+/* vertex constants read, in the packed order cg_vertex declares them (96 in order for vc[a0 + n]) */
+int cg_vc_map(const uint32_t* tok, uint8_t regs[96]) {
+    Tr t = {0};
+    Sb b = {0};
+    char* s = translate(tok, &t, &b);
+    (void)s;  /* only the parse is needed: it fills t.vcused and t.rel */
+    free(b.p);
+    int k = 0;
+    if (t.rel) {
+        for (int r = 0; r < 96; r++) regs[r] = (uint8_t)r;
+        return 96;
+    }
+    for (uint32_t r = 0; r < 96; r++)
+        if (t.vcused[r >> 5] >> (r & 31) & 1) regs[k++] = (uint8_t)r;
+    return k;
+}
+
 /* the constant register a vertex shader's clip w (view depth) comes from: `dp4 oPos.w, v0, cN` gives N, else -1 */
 int cg_wrow(const uint32_t* tok) {
     const uint32_t* p = tok + 1;
@@ -331,22 +348,32 @@ char* cg_vertex(const uint32_t* tok, uint32_t swz, uint32_t sizes) {
     if (!translate(tok, &t, &body)) { free(body.p); return NULL; }
     sb(&body, "%s", VS_END);
     /* vitaGL copies a program's whole uniform buffer on every draw, so declare only the constants the shader reads:
-       one uniform vc_N each (gl.c finds them by name), or the vc[96] array when it indexes with a0 (skinning) */
+       one packed array vc[K] (gl.c gathers those K rows into one upload), or all 96 in order when it indexes with a0
+       (skinning). gl.c's cg_vc_map gives the same order */
     Sb uni = {0};
     if (t.rel) {
         sb(&uni, "uniform float4 vc[96];\n");
     } else {
+        uint8_t map[96] = {0};
+        int K = 0;
         for (uint32_t r = 0; r < 96; r++)
-            if (t.vcused[r >> 5] >> (r & 31) & 1) sb(&uni, "uniform float4 vc_%u;\n", r);
-        char* o = body.p;  /* vc[N] -> vc_N, in place (never longer) */
+            if (t.vcused[r >> 5] >> (r & 31) & 1) map[r] = (uint8_t)K++;
+        if (K) sb(&uni, "uniform float4 vc[%d];\n", K);
+        char* o = body.p;  /* vc[N] -> vc[packed], in place (never longer) */
         for (const char* q = body.p; *q;) {
             if (q[0] == 'v' && q[1] == 'c' && q[2] == '[' && q[3] >= '0' && q[3] <= '9') {
-                *o++ = 'v', *o++ = 'c', *o++ = '_', q += 3;
-                while (*q >= '0' && *q <= '9') *o++ = *q++;
-                if (*q == ']') q++;
-            } else {
-                *o++ = *q++;
+                uint32_t r = 0;
+                const char* d = q + 3;
+                while (*d >= '0' && *d <= '9' && r < 96) r = r * 10 + (uint32_t)(*d++ - '0');
+                if (*d == ']' && r < 96) {
+                    char nb[16];
+                    int n = snprintf(nb, sizeof nb, "vc[%u]", map[r]);
+                    memcpy(o, nb, (size_t)n);
+                    o += n, q = d + 1;
+                    continue;
+                }
             }
+            *o++ = *q++;
         }
         *o = 0, body.n = (size_t)(o - body.p);
     }

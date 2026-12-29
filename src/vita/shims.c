@@ -62,6 +62,9 @@ uint32_t shim_new(const char* name, shim_fn fn, int pops) {
     /* no fence: they only read a resource's description (a buffer's Unlock does nothing, a surface's Release only counts), or lock the half of the game's
        dynamic VB/IB pair the worker is not drawing from */
     if (g_slot[k].kind && (strstr(name, "::GetDesc") || strstr(name, "::GetLevelCount") || strstr(name, "Buffer9::Unlock") || strstr(name, "Surface9::Release"))) g_slot[k].kind |= K_PURE;
+    /* resource creation (CreateTexture, CreateIndexBuffer ...): only guest memory and metadata for a new object, nothing
+       the worker draws from and no GL, so the game thread does not wait for it while the worker draws the last frame */
+    if (g_slot[k].kind && strstr(name, "::Create")) g_slot[k].kind |= K_PURE;
     if (g_slot[k].kind && strstr(name, "Buffer9::Lock")) g_slot[k].kind |= K_BUFLOCK;
     if (g_slot[k].kind && (strstr(name, "Buffer9::Release") || strstr(name, "Texture9::Release"))) g_slot[k].kind |= K_RELEASE;
     pthread_mutex_unlock(&g_lock);
